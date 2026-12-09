@@ -1,0 +1,7 @@
+discord.py>=2.7.0
+aiohttp
+Pillow
+yt-dlp
+imageio-ffmpeg
+PyNaCl
+deno
