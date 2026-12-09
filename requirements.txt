@@ -5,3 +5,4 @@ yt-dlp
 imageio-ffmpeg
 PyNaCl
 deno
+psycopg2-binary
