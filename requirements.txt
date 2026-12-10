@@ -6,3 +6,8 @@ imageio-ffmpeg
 PyNaCl
 deno
 psycopg2-binary
+discord.py[voice]
+davey>=0.2.0
+asyncpg
+python-dotenv
+
