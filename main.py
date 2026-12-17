@@ -63,6 +63,70 @@ def load_env_file():
 
 
 load_env_file()
+
+
+# ---------------- Many bots from one file ----------------
+# .env:  DISCORD_TOKEN=first bot (as before)   TOKEN_1=...   TOKEN_2=...   (any number)
+# Every extra bot runs as its own process with its own data (schema bot_1, or file bot_1.db).
+def start_extra_bots():
+    import atexit
+    import signal
+    import subprocess
+    if os.getenv("BOT_CHILD"):
+        return  # this process already is one of the extra bots
+    numbered = sorted((int(m.group(1)), value.strip()) for key, value in os.environ.items()
+                      if (m := re.fullmatch(r"token_(\d+)", key, re.I)) and value.strip())
+    main_token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not main_token and numbered:
+        main_token = os.environ["DISCORD_TOKEN"] = numbered[0][1]
+    seen, extras = {main_token}, []
+    for number, token in numbered:
+        if token not in seen:  # the same token twice would log one bot in two times
+            seen.add(token)
+            extras.append((number, token))
+    if not extras:
+        return
+    die_with_parent = None
+    if sys.platform.startswith("linux"):
+        import ctypes
+        libc = ctypes.CDLL(None)
+
+        def die_with_parent():
+            libc.prctl(1, signal.SIGTERM)
+
+    running = {}
+
+    def start(number, token):
+        env = dict(os.environ, DISCORD_TOKEN=token, BOT_CHILD=str(number))
+        return subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__)], env=env, preexec_fn=die_with_parent)
+
+    def watch():
+        waiting = {number: [token, time.time() + i * 5, 15] for i, (number, token) in enumerate(extras)}
+        while True:
+            for number, (token, when, delay) in list(waiting.items()):
+                process = running.get(number)
+                if process is not None:
+                    code = process.poll()
+                    if code is None:
+                        continue
+                    del running[number]
+                    if code == 78:  # bad token or intents off: restarting cannot help
+                        print(f"Bot TOKEN_{number} stopped: check its token and privileged intents.")
+                        del waiting[number]
+                    else:
+                        print(f"Bot TOKEN_{number} stopped (code {code}), restarting in {delay}s")
+                        waiting[number] = [token, time.time() + delay, min(delay * 2, 600)]
+                elif time.time() >= when:
+                    running[number] = start(number, token)
+            time.sleep(3)
+
+    atexit.register(lambda: [p.terminate() for p in list(running.values())])
+    threading.Thread(target=watch, daemon=True).start()
+    print(f"Starting {len(extras)} extra bot(s)")
+
+
+start_extra_bots()
+BOT_CHILD = os.getenv("BOT_CHILD", "")  # "" for the first bot, otherwise the number from TOKEN_<number>
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 # ---------------- PostgreSQL layer: lets the old SQLite-style db.execute("... ?") calls run on PostgreSQL ----------------
@@ -135,6 +199,11 @@ class PgDB:
                 cur.execute("SET statement_timeout = 20000")
         except Exception:
             pass
+        child = os.getenv("BOT_CHILD", "")
+        if child:  # each extra bot keeps its tables in its own schema (errors here must stop the bot)
+            with self.conn.cursor() as cur:
+                cur.execute(f"CREATE SCHEMA IF NOT EXISTS bot_{int(child)}")
+                cur.execute(f"SET search_path TO bot_{int(child)}")
         self._pk_cache.clear()
 
     def commit(self):
@@ -270,6 +339,8 @@ if db is None:
     import sqlite3
     _volume = os.environ.get("RAILWAY_VOLUME_MOUNT_PATH") or ("/data" if os.path.isdir("/data") else "")
     DB_PATH = os.environ.get("DB_PATH") or (os.path.join(_volume, "bot.db") if _volume else "bot.db")
+    if BOT_CHILD:
+        DB_PATH = os.path.join(os.path.dirname(DB_PATH), f"bot_{int(BOT_CHILD)}.db")
     print(f"!!! USING THE OLD SQLITE FILE: {os.path.abspath(DB_PATH)}")
     db = sqlite3.connect(DB_PATH)
     db.execute("PRAGMA journal_mode=WAL")
@@ -1618,7 +1689,6 @@ def get_prefix(bot: commands.Bot, message: discord.Message) -> list:
 SLASH_GROUPS = {
     "fun": ("Fun commands", "8ball coinflip roll choose rate howgay ship hug slap pat highfive joke fact truth "
                             "dare riddle wouldyourather reverse mock"),
-    "game": ("Games", "rps tictactoe trivia hangman guess blackjack slots gamble highlow dice mathrace"),
     "info": ("Server and member information", "si mc userinfo avatar servericon roleinfo invites invited"),
     "tool": ("Handy tools", "afk calc timestamp firstmessage channelinfo botinfo noprefix noprefixbanned "
                             "feedback report suggest recruit"),
@@ -1724,7 +1794,7 @@ async def upload_theme_emojis(client, have: set):
 # Slash commands that also work as an "external app": in group chats, DMs and servers without the bot.
 # Only commands that need no server belong here. Everything else stays limited to servers that added the bot.
 ANYWHERE_COMMANDS = {
-    "ping", "help", "info avatar", "tool calc", "tool timestamp", "tool botinfo", "game rps",
+    "ping", "help", "info avatar", "tool calc", "tool timestamp", "tool botinfo",
     "fun 8ball", "fun coinflip", "fun roll", "fun choose", "fun rate", "fun wouldyourather", "fun truth",
     "fun howgay", "fun dare", "fun riddle", "fun joke", "fun fact", "fun reverse", "fun mock",
 }
@@ -4965,51 +5035,12 @@ async def dmall(ctx: commands.Context, *, msg: str):
     await ctx.send(st(f"DM send finished. Sent: {sent} | Could not send: {failed}."), ephemeral=True)
 
 
-class RPSView(IconView):
-    def __init__(self, player_id: int):
-        super().__init__(timeout=60)
-        self.player_id = player_id
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id == self.player_id:
-            return True
-        await interaction.response.send_message(st("Run rps to start your own game."), ephemeral=True)
-        return False
-
-    async def play(self, interaction: discord.Interaction, mine: str):
-        if self.is_finished():
-            return
-        theirs = random.choice(list(RPS_BEATS))
-        self.stop()
-        if interaction.guild_id:
-            game_done(interaction.guild_id, self.player_id, RPS_BEATS[mine] == theirs)
-        await interaction.response.edit_message(content=st(f"You: **{mine}** | Me: **{theirs}**\n{rps_result(mine, theirs)}"), view=None)
-
-    @discord.ui.button(label="Rock", emoji="\U0001FAA8")
-    async def rock(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.play(interaction, "Rock")
-
-    @discord.ui.button(label="Paper", emoji="\U0001F4C4")
-    async def paper(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.play(interaction, "Paper")
-
-    @discord.ui.button(label="Scissors", emoji="✂️")
-    async def scissors(self, interaction: discord.Interaction, button: discord.ui.Button):
-        await self.play(interaction, "Scissors")
 
 
-RPS_BEATS = {"Rock": "Scissors", "Paper": "Rock", "Scissors": "Paper"}
 
 
-def rps_result(mine: str, theirs: str) -> str:
-    if mine == theirs:
-        return "\U0001F91D Draw!"
-    return ic("\U0001F389 You win!") if RPS_BEATS[mine] == theirs else ic("\U0001F916 I win!")
 
 
-@bot.hybrid_command(name="rps", description="Play rock paper scissors")
-async def rps(ctx: commands.Context):
-    await ctx.send(st("\U0001F3AE Choose your move:"), view=RPSView(ctx.author.id))
 
 
 # ---------------- AI chat ----------------
@@ -5293,7 +5324,7 @@ def make_button(label: str, emoji_name: str, fallback: str, callback=None, *,
 
 
 # ---------------- Bot emojis on every button and menu (no default emojis) ----------------
-# Name of the emoji in the white pack (emoji_white.py, run !emojilist to see them) for each interface icon.
+# Name of the emoji in the white pack (emoji.py, run !emojilist to see them) for each interface icon.
 # The first name that exists wins. An icon you do not have shows no emoji (a clean text button), never a default one.
 UI_ICONS = {
     "home": ("home",), "list": ("page", "info"), "invite": ("arrow_blue", "link"), "support": ("question", "info"),
@@ -6314,7 +6345,6 @@ def claim_daily(guild_id: int, user_id: int) -> str:
                         (DAILY_COINS, now, guild_id, user_id, now - 86400))
     db.commit()
     if cursor.rowcount:
-        quest_event(guild_id, user_id, daily=1, earn=DAILY_COINS)
         return f"You claimed {DAILY_COINS} coins."
     return f"You already claimed today. Come back <t:{wallet(guild_id, user_id)[1] + 86400}:R>."
 
@@ -8545,40 +8575,47 @@ PACK = {}      # emoji_pack name -> <:as_name:id>
 pack_lock = asyncio.Lock()
 
 
+PACK_ALIASES = {"ribbon": "x_bookmark", "envelope": "mail", "heart_p": "cmd_ship", "ping": "cmd_ping", "comet": "x_meteor",
+                "mega": "mic", "orbit": "planet", "cat": "x_cat", "sakura": "butterfly"}
+
+
+def read_emoji_file() -> dict:
+    """emoji.py next to main.py (loaded by path, so the pip package called emoji cannot get in the way)."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "emoji.py")
+    spec = importlib.util.spec_from_file_location("bot_emoji_pack", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.EMOJIS
+
+
 @bot.listen("on_ready")
 async def load_pack():
-    """Finds the ws_ emojis of the bot and uploads the missing ones from emoji_shvam.py."""
+    """Finds the ic_ emojis of the bot and uploads the missing ones from emoji.py."""
     global EMOJI_TICK, EMOJI_CROSS, EMOJI_GIVEAWAY
     async with pack_lock:
         try:
-            EMOJIS = {}
-            try:  # the white pack is the only icon pack: old emoji.py / emoji_pack.py and the pixel emojis are never used
-                EMOJIS.update(__import__("emoji_shvam").EMOJIS)
-            except ImportError:
-                pass
-            if not EMOJIS:
-                raise ImportError("emoji_shvam.py not found next to main.py")
+            images = read_emoji_file()
             have = {x.name: x for x in await bot.fetch_application_emojis()}
-            if "shvam_v2" not in have:  # new artwork: remove the old black-tile emojis once, then upload again
-                for old in [n for n in have if n.startswith("shvam_")]:
-                    await have.pop(old).delete()
-                await bot.create_application_emoji(name="shvam_v2", image=base64.b64decode(EMOJIS["tick"]))
-        except (ImportError, AttributeError, discord.HTTPException) as error:
-            return print(f"Emoji pack: {error}")
-        for name, data in EMOJIS.items():
+        except (OSError, AttributeError, SyntaxError, discord.HTTPException) as error:
+            return print(f"Emoji pack: {error!r}")
+        for name, data in images.items():
             try:
-                emoji = have.get(f"shvam_{name}") or await bot.create_application_emoji(
-                    name=f"shvam_{name}", image=base64.b64decode(data))
+                emoji = have.get(f"ic_{name}") or await bot.create_application_emoji(
+                    name=f"ic_{name}", image=base64.b64decode(data))
             except discord.HTTPException as error:
                 print(f"Emoji pack {name}: {error}")
                 continue
             PACK[name] = str(emoji)
             if name.startswith("vc_"):
                 TV_ICONS[name[3:]] = str(emoji)
+        for alias, target in PACK_ALIASES.items():
+            if target in PACK:
+                PACK[alias] = PACK[target]
         EMOJI_TICK = PACK.get("tick", EMOJI_TICK)
         EMOJI_CROSS = PACK.get("cross", EMOJI_CROSS)
         EMOJI_GIVEAWAY = PACK.get("giveaway", EMOJI_GIVEAWAY)
-        print(f"Emoji pack: {len(PACK)}/{len(EMOJIS)} ready")
+        print(f"Emoji pack: {sum(n in PACK for n in images)}/{len(images)} ready")
 
 
 def tv_panel_view() -> discord.ui.View:
@@ -8806,27 +8843,6 @@ async def start_scheduler():
 
 
 # ---------------- More fun and games ----------------
-class GameView(IconView):
-    """Base for games: only the listed players can press the buttons."""
-
-    def __init__(self, players: list, timeout: float = 180):
-        super().__init__(timeout=timeout)
-        self.players, self.message = players, None
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        if interaction.user.id in self.players:
-            return True
-        await interaction.response.send_message(st("This is not your game. Start your own with the same command."), ephemeral=True)
-        return False
-
-    async def on_timeout(self):
-        for item in self.children:
-            item.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(view=self)
-            except discord.HTTPException:
-                pass
 
 
 def game_card(title: str, text: str, icon: str = "TADAA") -> discord.Embed:
@@ -8837,213 +8853,26 @@ def no_coins_text(bet: int) -> str:
     return f"You need {bet} coins for that. Use the daily command to claim coins."
 
 
-# ----- Tic-tac-toe -----
-WIN_LINES = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (0, 3, 6), (1, 4, 7), (2, 5, 8), (0, 4, 8), (2, 4, 6)]
 
 
-def ttt_winner(board: list):
-    for a, b, c in WIN_LINES:
-        if board[a] and board[a] == board[b] == board[c]:
-            return board[a], (a, b, c)
-    return None, None
 
 
-def ttt_bot_move(board: list, me: str, them: str) -> int:
-    for mark in (me, them):  # win if possible, otherwise block
-        for line in WIN_LINES:
-            cells = [board[i] for i in line]
-            if cells.count(mark) == 2 and cells.count(None) == 1:
-                return line[cells.index(None)]
-    if board[4] is None:
-        return 4
-    return random.choice([i for i in range(9) if board[i] is None])
 
 
-class TicTacToeView(GameView):
-    def __init__(self, x_id: int, o_id: int, bot_plays: bool):
-        super().__init__([x_id, o_id], timeout=300)
-        self.x_id, self.o_id, self.bot_plays = x_id, o_id, bot_plays
-        self.board, self.turn, self.result = [None] * 9, "X", None
-        for i in range(9):
-            button = discord.ui.Button(label="​", style=discord.ButtonStyle.secondary, row=i // 3)
-            button.callback = self.make_callback(i)
-            self.add_item(button)
-
-    def make_callback(self, index: int):
-        async def callback(interaction: discord.Interaction):
-            await self.move(interaction, index)
-        return callback
-
-    def text(self) -> str:
-        head = f"**X** <@{self.x_id}>  vs  **O** <@{self.o_id}>\n"
-        if self.result:
-            return head + self.result
-        return head + f"<@{self.x_id if self.turn == 'X' else self.o_id}>'s turn ({self.turn})"
-
-    def place(self, index: int):
-        self.board[index] = self.turn
-        button = self.children[index]
-        button.label, button.disabled = self.turn, True
-        button.style = discord.ButtonStyle.danger if self.turn == "X" else discord.ButtonStyle.success
-        winner, line = ttt_winner(self.board)
-        if winner:
-            for i in line:
-                self.children[i].style = discord.ButtonStyle.primary
-            who = self.x_id if winner == "X" else self.o_id
-            self.result = ic(f"\U0001F389 <@{who}> wins!")
-        elif all(self.board):
-            self.result = "\U0001F91D It is a draw!"
-        else:
-            self.turn = "O" if self.turn == "X" else "X"
-        if self.result:
-            for item in self.children:
-                item.disabled = True
-            self.stop()
-
-    async def move(self, interaction: discord.Interaction, index: int):
-        if interaction.user.id != (self.x_id if self.turn == "X" else self.o_id):
-            return await say(interaction, "It is not your turn.")
-        if self.board[index]:
-            return await say(interaction, "That square is taken.")
-        self.place(index)
-        if not self.result and self.bot_plays:
-            self.place(ttt_bot_move(self.board, "O", "X"))
-        if self.result:
-            winner = ttt_winner(self.board)[0]
-            for mark, user_id in (("X", self.x_id), ("O", self.o_id)):
-                if not (self.bot_plays and mark == "O"):
-                    game_done(interaction.guild_id, user_id, winner == mark)
-        await interaction.response.edit_message(content=st(self.text()), view=self, allowed_mentions=NO_PINGS)
 
 
-@bot.hybrid_command(name="tictactoe", aliases=["ttt"], description="Play tic-tac-toe against a member, or against me")
-@commands.guild_only()
-@app_commands.guild_only()
-@app_commands.describe(opponent="Who to play. Leave empty to play me")
-async def tictactoe(ctx: commands.Context, opponent: Optional[discord.Member] = None):
-    opponent = opponent or ctx.guild.me
-    if opponent == ctx.author or (opponent.bot and opponent != ctx.guild.me):
-        return await ctx.send(st("Pick another person, or leave it empty to play me."), ephemeral=True)
-    view = TicTacToeView(ctx.author.id, opponent.id, opponent == ctx.guild.me)
-    view.message = await ctx.send(st(view.text()), view=view, allowed_mentions=NO_PINGS)
 
 
-# ----- Trivia -----
-TRIVIA = [
-    ("What is the largest planet in our solar system?", "Jupiter", ["Saturn", "Neptune", "Mars"]),
-    ("How many continents are there?", "7", ["5", "6", "8"]),
-    ("What is the capital of Japan?", "Tokyo", ["Kyoto", "Osaka", "Seoul"]),
-    ("Which gas do plants take in?", "Carbon dioxide", ["Oxygen", "Nitrogen", "Helium"]),
-    ("How many sides does a hexagon have?", "6", ["5", "7", "8"]),
-    ("Which ocean is the largest?", "Pacific", ["Atlantic", "Indian", "Arctic"]),
-    ("What is H2O commonly called?", "Water", ["Salt", "Hydrogen", "Air"]),
-    ("Who painted the Mona Lisa?", "Leonardo da Vinci", ["Picasso", "Van Gogh", "Michelangelo"]),
-    ("What is the hardest natural substance?", "Diamond", ["Gold", "Iron", "Quartz"]),
-    ("How many days are in a leap year?", "366", ["365", "364", "367"]),
-    ("Which planet is known as the Red Planet?", "Mars", ["Venus", "Mercury", "Jupiter"]),
-    ("What is the capital of France?", "Paris", ["Lyon", "Rome", "Madrid"]),
-    ("How many players are on a football (soccer) team on the pitch?", "11", ["9", "10", "12"]),
-    ("Which animal is the fastest on land?", "Cheetah", ["Lion", "Horse", "Leopard"]),
-    ("What is the smallest prime number?", "2", ["1", "3", "5"]),
-    ("Which language has the most native speakers?", "Mandarin Chinese", ["English", "Spanish", "Hindi"]),
-    ("What do bees make?", "Honey", ["Silk", "Milk", "Wax paper"]),
-    ("Which country gave us pizza?", "Italy", ["Greece", "France", "Spain"]),
-    ("How many colors are in a rainbow?", "7", ["5", "6", "8"]),
-    ("What is the tallest animal?", "Giraffe", ["Elephant", "Camel", "Ostrich"]),
-    ("Which planet has rings and is the second largest?", "Saturn", ["Uranus", "Mars", "Earth"]),
-    ("What is the boiling point of water in Celsius?", "100", ["90", "110", "120"]),
-    ("Who wrote Romeo and Juliet?", "William Shakespeare", ["Charles Dickens", "Mark Twain", "Homer"]),
-    ("Which is the longest river in Africa?", "Nile", ["Congo", "Niger", "Zambezi"]),
-    ("How many bones does an adult human have?", "206", ["180", "250", "300"]),
-]
-TRIVIA_REWARD = 20
 
 
-class TriviaView(GameView):
-    def __init__(self, user_id: int, guild_id: int, question: str, correct: str, options: list):
-        super().__init__([user_id], timeout=30)
-        self.user_id, self.guild_id, self.question, self.correct = user_id, guild_id, question, correct
-        for option in options:
-            button = discord.ui.Button(label=option[:80], style=discord.ButtonStyle.secondary)
-            button.callback = self.make_callback(option)
-            self.add_item(button)
-
-    def make_callback(self, choice: str):
-        async def callback(interaction: discord.Interaction):
-            await self.answer(interaction, choice)
-        return callback
-
-    async def answer(self, interaction: discord.Interaction, choice: str):
-        self.stop()
-        for item in self.children:
-            item.disabled = True
-            if item.label == self.correct:
-                item.style = discord.ButtonStyle.success
-            elif item.label == choice:
-                item.style = discord.ButtonStyle.danger
-        right = choice == self.correct
-        game_done(self.guild_id, self.user_id, right, TRIVIA_REWARD if right else 0, trivia_win=int(right))
-        if right:
-            add_coins(self.guild_id, self.user_id, TRIVIA_REWARD)
-            result = ic(f"\U0001F389 Correct! You earned {TRIVIA_REWARD} coins.")
-        else:
-            result = f"Wrong. The answer was **{self.correct}**."
-        await interaction.response.edit_message(embed=game_card("Trivia", f"**{self.question}**\n\n{result}", "bughunter"), view=self)
 
 
-@bot.hybrid_command(name="trivia", description="Answer a trivia question and win coins")
-@commands.guild_only()
-@app_commands.guild_only()
-async def trivia(ctx: commands.Context):
-    question, correct, wrong = random.choice(TRIVIA)
-    options = [correct] + wrong
-    random.shuffle(options)
-    view = TriviaView(ctx.author.id, ctx.guild.id, question, correct, options)
-    view.message = await ctx.send(embed=game_card("Trivia", f"**{question}**\nYou have 30 seconds. Right answer: {TRIVIA_REWARD} coins.", "bughunter"), view=view)
 
 
-# ----- Slots and gambling -----
-SLOT_SYMBOLS = ["\U0001F352", "\U0001F34B", "\U0001F347", "\U0001F514", "\U0001F48E", "7️⃣"]
-SLOT_JACKPOTS = {"\U0001F48E": 10, "7️⃣": 15}
 
 
-@bot.hybrid_command(name="slots", description="Spin the slot machine with your coins")
-@commands.guild_only()
-@app_commands.guild_only()
-@app_commands.describe(bet="Coins to bet, 1 to 1000")
-async def slots(ctx: commands.Context, bet: int = 10):
-    if not 1 <= bet <= 1000:
-        return await ctx.send(st("Choose a bet from 1 to 1000 coins."), ephemeral=True)
-    if not take_coins(ctx.guild.id, ctx.author.id, bet):
-        return await ctx.send(st(no_coins_text(bet)), ephemeral=True)
-    reels = [random.choice(SLOT_SYMBOLS) for _ in range(3)]
-    kinds = len(set(reels))
-    won = bet * SLOT_JACKPOTS.get(reels[0], 5) if kinds == 1 else int(bet * 1.5) if kinds == 2 else 0
-    if won:
-        add_coins(ctx.guild.id, ctx.author.id, won)
-    game_done(ctx.guild.id, ctx.author.id, won > bet, max(0, won - bet))
-    reels = [e(f"chara{SLOT_SYMBOLS.index(symbol) + 1}", symbol) for symbol in reels]
-    result = f"You won **{won}** coins!" if won else f"You lost {bet} coins."
-    await ctx.send(embed=game_card("Slots", f"# {' '.join(reels)}\n{result}\nBalance: **{wallet(ctx.guild.id, ctx.author.id)[0]}** coins", "sponsor"))
 
 
-@bot.hybrid_command(name="gamble", description="Bet coins on a coin flip")
-@commands.guild_only()
-@app_commands.guild_only()
-@app_commands.describe(bet="Coins to bet", side="heads or tails")
-@app_commands.choices(side=[app_commands.Choice(name="Heads", value="heads"), app_commands.Choice(name="Tails", value="tails")])
-async def gamble(ctx: commands.Context, bet: int, side: str = "heads"):
-    side = side.lower()
-    if side not in ("heads", "tails") or not 1 <= bet <= 1000:
-        return await ctx.send(st("Choose a bet from 1 to 1000 coins and heads or tails."), ephemeral=True)
-    if not take_coins(ctx.guild.id, ctx.author.id, bet):
-        return await ctx.send(st(no_coins_text(bet)), ephemeral=True)
-    landed = random.choice(["heads", "tails"])
-    if landed == side:
-        add_coins(ctx.guild.id, ctx.author.id, bet * 2)
-    game_done(ctx.guild.id, ctx.author.id, landed == side, bet if landed == side else 0)
-    result = f"It landed on **{landed}**. " + (f"You won {bet} coins!" if landed == side else f"You lost {bet} coins.")
-    await ctx.send(st(f"\U0001FA99 {result} Balance: {wallet(ctx.guild.id, ctx.author.id)[0]}"))
 
 
 @bot.hybrid_command(name="daily", description="Claim your daily coins")
@@ -9070,224 +8899,26 @@ async def leaderboard(ctx: commands.Context):
     await ctx.send(embed=game_card("Leaderboard", "\n".join(lines) or "Nobody has coins yet. Use the daily command.", "crown"), allowed_mentions=NO_PINGS)
 
 
-# ----- Blackjack -----
-CARD_NAMES = {1: "A", 11: "J", 12: "Q", 13: "K"}
 
 
-def hand_value(hand: list) -> int:
-    total = sum(10 if rank >= 10 else 11 if rank == 1 else rank for rank in hand)
-    aces = hand.count(1)
-    while total > 21 and aces:
-        total, aces = total - 10, aces - 1
-    return total
 
 
-def show_hand(hand: list) -> str:
-    return " ".join(f"`{CARD_NAMES.get(rank, rank)}`" for rank in hand)
 
 
-class BlackjackView(GameView):
-    def __init__(self, user_id: int, guild_id: int, bet: int):
-        super().__init__([user_id], timeout=120)
-        self.user_id, self.guild_id, self.bet = user_id, guild_id, bet
-        self.deck = [rank for rank in range(1, 14) for _ in range(4)]
-        random.shuffle(self.deck)
-        self.player, self.dealer = [self.deck.pop(), self.deck.pop()], [self.deck.pop(), self.deck.pop()]
-        self.done = False
-        self.add_button_row()
-
-    def add_button_row(self):
-        hit = discord.ui.Button(label="Hit", style=discord.ButtonStyle.primary)
-        stand = discord.ui.Button(label="Stand", style=discord.ButtonStyle.success)
-        hit.callback, stand.callback = self.hit, self.stand
-        self.add_item(hit)
-        self.add_item(stand)
-
-    def embed(self, reveal: bool, result: str = "") -> discord.Embed:
-        dealer = show_hand(self.dealer) + f" = {hand_value(self.dealer)}" if reveal else f"`{CARD_NAMES.get(self.dealer[0], self.dealer[0])}` `?`"
-        text = (f"**Your hand:** {show_hand(self.player)} = {hand_value(self.player)}\n**Dealer:** {dealer}\n"
-                f"**Bet:** {self.bet} coins\n\n{result}")
-        return game_card("Blackjack", text, "sponsor")
-
-    def settle(self) -> str:
-        """Plays the dealer, pays the player and returns the result text."""
-        self.done = True
-        mine = hand_value(self.player)
-        if mine <= 21:
-            while hand_value(self.dealer) < 17:
-                self.dealer.append(self.deck.pop())
-        theirs = hand_value(self.dealer)
-        natural = mine == 21 and len(self.player) == 2
-        if mine > 21:
-            payout, text = 0, f"Bust! You lost {self.bet} coins."
-        elif natural and not (theirs == 21 and len(self.dealer) == 2):
-            payout, text = int(self.bet * 2.5), "Blackjack!"
-        elif theirs > 21 or mine > theirs:
-            payout, text = self.bet * 2, "You win!"
-        elif mine == theirs:
-            payout, text = self.bet, "Push. Your bet was returned."
-        else:
-            payout, text = 0, f"Dealer wins. You lost {self.bet} coins."
-        game_done(self.guild_id, self.user_id, payout > self.bet, max(0, payout - self.bet))
-        if payout:
-            add_coins(self.guild_id, self.user_id, payout)
-            if payout > self.bet:
-                text += f" You won {payout - self.bet} coins."
-        return text + f"\nBalance: {wallet(self.guild_id, self.user_id)[0]}"
-
-    async def finish(self, interaction: discord.Interaction):
-        self.stop()
-        for item in self.children:
-            item.disabled = True
-        await interaction.response.edit_message(embed=self.embed(True, self.settle()), view=self)
-
-    async def hit(self, interaction: discord.Interaction):
-        self.player.append(self.deck.pop())
-        if hand_value(self.player) >= 21:
-            return await self.finish(interaction)
-        await interaction.response.edit_message(embed=self.embed(False))
-
-    async def stand(self, interaction: discord.Interaction):
-        await self.finish(interaction)
 
 
-@bot.hybrid_command(name="blackjack", aliases=["bj"], description="Play blackjack with your coins")
-@commands.guild_only()
-@app_commands.guild_only()
-@app_commands.describe(bet="Coins to bet, 1 to 1000")
-async def blackjack(ctx: commands.Context, bet: int = 20):
-    if not 1 <= bet <= 1000:
-        return await ctx.send(st("Choose a bet from 1 to 1000 coins."), ephemeral=True)
-    if not take_coins(ctx.guild.id, ctx.author.id, bet):
-        return await ctx.send(st(no_coins_text(bet)), ephemeral=True)
-    view = BlackjackView(ctx.author.id, ctx.guild.id, bet)
-    if hand_value(view.player) == 21:  # a natural blackjack ends the game at once
-        view.stop()
-        return await ctx.send(embed=view.embed(True, view.settle()))
-    view.message = await ctx.send(embed=view.embed(False), view=view)
 
 
-# ----- Hangman and number guessing -----
-HANGMAN_WORDS = ["python", "discord", "server", "keyboard", "rainbow", "pirate", "galaxy", "castle", "dragon", "planet",
-                 "jungle", "guitar", "pizza", "robot", "island", "thunder", "wizard", "volcano", "diamond", "mystery",
-                 "rocket", "garden", "bridge", "forest", "monster", "silver", "winter", "puzzle", "magnet", "lantern"]
-HANGMAN_STAGES = ["", " O", " O\n |", " O\n/|", " O\n/|\\", " O\n/|\\\n/", " O\n/|\\\n/ \\"]
 
 
-class GuessModal(discord.ui.Modal):
-    def __init__(self, game, title: str, label: str, length: int):
-        super().__init__(title=title)
-        self.game = game
-        self.value = discord.ui.TextInput(label=label, max_length=length)
-        self.add_item(self.value)
-
-    async def on_submit(self, interaction: discord.Interaction):
-        await self.game.guess(interaction, self.value.value.strip().lower())
-
-    async def on_error(self, interaction: discord.Interaction, error: Exception):
-        print(f"Guess form error: {error!r}")
-        await say(interaction, "Something went wrong. Check my permissions and the console.")
 
 
-class HangmanView(GameView):
-    def __init__(self, user_id: int, guild_id: int):
-        super().__init__([user_id], timeout=300)
-        self.user_id, self.guild_id = user_id, guild_id
-        self.word, self.guessed, self.lives, self.result = random.choice(HANGMAN_WORDS), set(), 6, ""
-        button = discord.ui.Button(label="Guess", style=discord.ButtonStyle.primary)
-        button.callback = self.open_form
-        self.add_item(button)
-
-    def embed(self) -> discord.Embed:
-        shown = " ".join(c.upper() if c in self.guessed else "_" for c in self.word)
-        art = HANGMAN_STAGES[6 - self.lives] or "(no mistakes yet)"
-        wrong = ", ".join(sorted(c for c in self.guessed if c not in self.word)) or "none"
-        return game_card("Hangman", f"```\n{art}\n```\n# `{shown}`\nWrong letters: {wrong}\nLives left: **{self.lives}**\n{self.result}", "roleplay")
-
-    async def open_form(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(GuessModal(self, "Hangman", "A letter or the whole word", 20))
-
-    async def guess(self, interaction: discord.Interaction, value: str):
-        if self.is_finished():
-            return await say(interaction, "This game is over.")
-        if not value.isalpha():
-            return await say(interaction, "Enter letters only.")
-        if len(value) == 1:
-            if value in self.guessed:
-                return await say(interaction, "You already tried that letter.")
-            self.guessed.add(value)
-            if value not in self.word:
-                self.lives -= 1
-        elif value == self.word:
-            self.guessed |= set(self.word)
-        else:
-            self.lives -= 1
-        won = all(c in self.guessed for c in self.word)
-        if won:
-            add_coins(self.guild_id, self.user_id, 15)
-            self.result = ic("\U0001F389 You got it! You earned 15 coins.")
-        elif self.lives <= 0:
-            self.result = f"You lost. The word was **{self.word}**."
-        if won or self.lives <= 0:
-            game_done(self.guild_id, self.user_id, won, 15 if won else 0)
-            self.stop()
-            for item in self.children:
-                item.disabled = True
-        await interaction.response.edit_message(embed=self.embed(), view=self)
 
 
-@bot.hybrid_command(name="hangman", description="Guess the hidden word")
-@commands.guild_only()
-@app_commands.guild_only()
-async def hangman(ctx: commands.Context):
-    view = HangmanView(ctx.author.id, ctx.guild.id)
-    view.message = await ctx.send(embed=view.embed(), view=view)
 
 
-class NumberGuessView(GameView):
-    def __init__(self, user_id: int, guild_id: int):
-        super().__init__([user_id], timeout=300)
-        self.user_id, self.guild_id = user_id, guild_id
-        self.number, self.tries, self.hint = random.randint(1, 100), 7, "Guess a number from 1 to 100."
-        button = discord.ui.Button(label="Guess", style=discord.ButtonStyle.primary)
-        button.callback = self.open_form
-        self.add_item(button)
-
-    def embed(self) -> discord.Embed:
-        return game_card("Number Guess", f"{self.hint}\nTries left: **{self.tries}**", "bughunter")
-
-    async def open_form(self, interaction: discord.Interaction):
-        await interaction.response.send_modal(GuessModal(self, "Number Guess", "Your guess (1 to 100)", 3))
-
-    async def guess(self, interaction: discord.Interaction, value: str):
-        if self.is_finished():
-            return await say(interaction, "This game is over.")
-        if not value.isdigit() or not 1 <= int(value) <= 100:
-            return await say(interaction, "Enter a number from 1 to 100.")
-        number = int(value)
-        self.tries -= 1
-        if number == self.number:
-            add_coins(self.guild_id, self.user_id, 25)
-            self.hint = ic(f"\U0001F389 Correct, it was **{self.number}**! You earned 25 coins.")
-        elif self.tries <= 0:
-            self.hint = f"Out of tries. The number was **{self.number}**."
-        else:
-            self.hint = f"{number} is too {'low' if number < self.number else 'high'}. Try again."
-        if number == self.number or self.tries <= 0:
-            won = number == self.number
-            game_done(self.guild_id, self.user_id, won, 25 if won else 0)
-            self.stop()
-            for item in self.children:
-                item.disabled = True
-        await interaction.response.edit_message(embed=self.embed(), view=self)
 
 
-@bot.hybrid_command(name="guess", description="Guess my number from 1 to 100")
-@commands.guild_only()
-@app_commands.guild_only()
-async def guess_game(ctx: commands.Context):
-    view = NumberGuessView(ctx.author.id, ctx.guild.id)
-    view.message = await ctx.send(embed=view.embed(), view=view)
 
 
 # ----- Would you rather, truth, dare, riddles -----
@@ -9461,13 +9092,9 @@ async def highfive(ctx: commands.Context, member: discord.Member):
 
 
 # ============================================================
-#          Quests, triggers, economy, new games, tools
+#          Triggers, economy, tools
 # ============================================================
 for _table in (
-    "quest_progress (guild_id INTEGER, user_id INTEGER, period TEXT, stat TEXT, amount INTEGER, PRIMARY KEY (guild_id, user_id, period, stat))",
-    "quest_assigned (guild_id INTEGER, user_id INTEGER, period TEXT, slot INTEGER, quest TEXT, PRIMARY KEY (guild_id, user_id, period, slot))",
-    "quest_claims (guild_id INTEGER, user_id INTEGER, period TEXT, quest TEXT, PRIMARY KEY (guild_id, user_id, period, quest))",
-    "quest_rerolls (guild_id INTEGER, user_id INTEGER, period TEXT, PRIMARY KEY (guild_id, user_id, period))",
     "bank (guild_id INTEGER, user_id INTEGER, coins INTEGER DEFAULT 0, PRIMARY KEY (guild_id, user_id))",
     "cooldowns (guild_id INTEGER, user_id INTEGER, action TEXT, ready INTEGER, PRIMARY KEY (guild_id, user_id, action))",
     "loot (guild_id INTEGER, user_id INTEGER, item TEXT, qty INTEGER, PRIMARY KEY (guild_id, user_id, item))",
@@ -9492,233 +9119,41 @@ def server_command(name: str, description: str, aliases: Optional[list] = None):
     return decorator
 
 
-# ---------------- Quests ----------------
 # id: (stat, goal, reward, text)
-DAILY_QUESTS = {
-    "d_play": ("play", 5, 60, "Play 5 games"),
-    "d_win": ("win", 3, 80, "Win 3 games"),
-    "d_trivia": ("trivia_win", 2, 60, "Answer 2 trivia questions correctly"),
-    "d_work": ("work", 2, 70, "Work 2 times"),
-    "d_fish": ("fish", 5, 60, "Go fishing 5 times"),
-    "d_mine": ("mine", 4, 60, "Go mining 4 times"),
-    "d_hunt": ("hunt", 3, 60, "Go hunting 3 times"),
-    "d_earn": ("earn", 200, 75, "Earn 200 coins"),
-    "d_daily": ("daily", 1, 40, "Claim your daily coins"),
-    "d_sell": ("sell", 8, 50, "Sell 8 pieces of loot"),
-    "d_math": ("math_win", 3, 60, "Win 3 math races"),
-}
-WEEKLY_QUESTS = {
-    "w_play": ("play", 30, 300, "Play 30 games"),
-    "w_win": ("win", 15, 400, "Win 15 games"),
-    "w_work": ("work", 10, 300, "Work 10 times"),
-    "w_fish": ("fish", 30, 300, "Go fishing 30 times"),
-    "w_mine": ("mine", 25, 300, "Go mining 25 times"),
-    "w_hunt": ("hunt", 20, 300, "Go hunting 20 times"),
-    "w_earn": ("earn", 1500, 400, "Earn 1500 coins"),
-    "w_daily": ("daily", 5, 250, "Claim daily coins on 5 days"),
-}
-ACHIEVEMENTS = {
-    "a_play1": ("play", 10, 100, "Rookie: play 10 games"),
-    "a_play2": ("play", 100, 500, "Veteran: play 100 games"),
-    "a_win1": ("win", 25, 250, "Winner: win 25 games"),
-    "a_win2": ("win", 250, 1500, "Champion: win 250 games"),
-    "a_work": ("work", 50, 500, "Hard worker: work 50 times"),
-    "a_fish": ("fish", 100, 500, "Angler: fish 100 times"),
-    "a_mine": ("mine", 100, 500, "Miner: mine 100 times"),
-    "a_hunt": ("hunt", 100, 500, "Hunter: hunt 100 times"),
-    "a_earn": ("earn", 10000, 1000, "Tycoon: earn 10000 coins"),
-}
-QUEST_POOLS = {"day": (DAILY_QUESTS, 3), "week": (WEEKLY_QUESTS, 2)}
-REROLL_COST = 50
 
 
-def quest_period(kind: str) -> str:
-    now = datetime.now(timezone.utc)
-    if kind == "day":
-        return f"d:{now:%Y-%m-%d}"
-    if kind == "week":
-        year, week, _ = now.isocalendar()
-        return f"w:{year}-{week:02d}"
-    return "all"
 
 
-def quest_reset(kind: str) -> int:
-    """Unix time when the current day or week of quests ends (UTC)."""
-    now = datetime.now(timezone.utc)
-    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    if kind == "week":
-        midnight += timedelta(days=6 - now.weekday())
-    return int(midnight.timestamp())
 
 
-def quest_event(guild_id: int, user_id: int, **stats):
-    """Record progress, for example quest_event(g, u, play=1, win=1, earn=20)."""
-    for stat, amount in stats.items():
-        if amount <= 0:
-            continue
-        for kind in ("day", "week", "all"):
-            run_sql("INSERT INTO quest_progress VALUES (?, ?, ?, ?, ?) ON CONFLICT(guild_id, user_id, period, stat) "
-                    "DO UPDATE SET amount=quest_progress.amount+excluded.amount", guild_id, user_id, quest_period(kind), stat, int(amount))
 
 
-def game_done(guild_id: int, user_id: int, won: bool, profit: int = 0, **extra):
-    quest_event(guild_id, user_id, play=1, win=int(won), earn=profit, **extra)
 
 
-def quest_amount(guild_id: int, user_id: int, period: str, stat: str) -> int:
-    rows = run_sql("SELECT amount FROM quest_progress WHERE guild_id=? AND user_id=? AND period=? AND stat=?",
-                   guild_id, user_id, period, stat)
-    return rows[0][0] if rows else 0
 
 
-def assigned_quests(guild_id: int, user_id: int, kind: str) -> list:
-    """The quest ids this member has for the current day or week (picked on first use)."""
-    pool, count = QUEST_POOLS[kind]
-    period = quest_period(kind)
-    query = "SELECT slot, quest FROM quest_assigned WHERE guild_id=? AND user_id=? AND period=? ORDER BY slot"
-    rows = run_sql(query, guild_id, user_id, period)
-    if not rows:
-        for slot, quest in enumerate(random.sample(list(pool), count), 1):
-            run_sql("INSERT OR IGNORE INTO quest_assigned VALUES (?, ?, ?, ?, ?)", guild_id, user_id, period, slot, quest)
-        rows = run_sql(query, guild_id, user_id, period)
-    return [quest for _, quest in rows if quest in pool]
 
 
-def quest_claimed(guild_id: int, user_id: int, period: str, quest: str) -> bool:
-    return bool(run_sql("SELECT 1 FROM quest_claims WHERE guild_id=? AND user_id=? AND period=? AND quest=?",
-                        guild_id, user_id, period, quest))
 
 
-def claim_quests(guild_id: int, user_id: int) -> str:
-    """Pays every finished quest and achievement that was not paid yet."""
-    groups = [("day", DAILY_QUESTS, assigned_quests(guild_id, user_id, "day")),
-              ("week", WEEKLY_QUESTS, assigned_quests(guild_id, user_id, "week")),
-              ("all", ACHIEVEMENTS, list(ACHIEVEMENTS))]
-    done, total = 0, 0
-    for kind, pool, ids in groups:
-        period = quest_period(kind)
-        for quest in ids:
-            stat, goal, reward, _ = pool[quest]
-            if quest_amount(guild_id, user_id, period, stat) < goal:
-                continue
-            cursor = db.execute("INSERT OR IGNORE INTO quest_claims VALUES (?, ?, ?, ?)", (guild_id, user_id, period, quest))
-            db.commit()
-            if cursor.rowcount:
-                add_coins(guild_id, user_id, reward)
-                done, total = done + 1, total + reward
-    if not done:
-        return "No finished quests to claim yet."
-    return f"You claimed {done} quest reward(s) for **{total}** coins."
 
 
-def quest_embed(member: discord.Member, kind: str) -> discord.Embed:
-    guild_id, user_id = member.guild.id, member.id
-    period = quest_period(kind)
-    if kind == "all":
-        title, pool, ids, reset = "Achievements", ACHIEVEMENTS, list(ACHIEVEMENTS), "These never reset."
-    else:
-        title = "Daily Quests" if kind == "day" else "Weekly Quests"
-        pool, ids = QUEST_POOLS[kind][0], assigned_quests(guild_id, user_id, kind)
-        reset = f"New quests <t:{quest_reset(kind)}:R>."
-    lines = [member.mention]
-    for number, quest in enumerate(ids, 1):
-        stat, goal, reward, text = pool[quest]
-        have = min(goal, quest_amount(guild_id, user_id, period, stat))
-        if quest_claimed(guild_id, user_id, period, quest):
-            mark, state = e("Tick", "✅"), "Claimed"
-        elif have >= goal:
-            mark, state = e("giftbox", "\U0001F381"), "**Ready to claim**"
-        else:
-            mark, state = e(ni("quest", "page"), "\U0001F4DC"), f"{have}/{goal}"
-        lines.append(f"{mark} **{number}. {text}** ({reward} coins)\n`{meter(have * 100 // goal)}` {state}")
-    lines.append(reset)
-    return simple_card(title, "\n".join(lines), ni("quest", "TADAA"))
 
 
-class QuestView(OwnerView):
-    def __init__(self, member: discord.Member):
-        super().__init__(member.id)
-        self.member, self.kind = member, "day"
-        self.add_button("Daily", "white_time", "\U0001F4C5", self.make_page("day"), style=discord.ButtonStyle.primary)
-        self.add_button("Weekly", "page", "\U0001F5D3", self.make_page("week"))
-        self.add_button("Achievements", "crown", "\U0001F3C6", self.make_page("all"))
-        self.add_button("Claim Rewards", "giftbox", "\U0001F381", self.claim, style=discord.ButtonStyle.success)
-
-    def make_page(self, kind: str):
-        async def show(interaction):
-            self.kind = kind
-            await interaction.response.edit_message(embed=quest_embed(self.member, kind))
-        return show
-
-    async def claim(self, interaction):
-        result = claim_quests(interaction.guild_id, interaction.user.id)
-        await interaction.response.edit_message(embed=quest_embed(self.member, self.kind))
-        await say(interaction, result)
 
 
-async def show_quests(ctx: commands.Context, kind: str):
-    view = QuestView(ctx.author)
-    view.kind = kind
-    await send_menu(ctx, view, quest_embed(ctx.author, kind))
 
 
-@bot.hybrid_group(name="quest", fallback="daily", description="Quests that pay coins", invoke_without_command=True)
-@app_commands.guild_only()
-@commands.guild_only()
-async def quest_group(ctx: commands.Context):
-    await show_quests(ctx, "day")
 
 
-@quest_group.command(name="weekly", description="Your weekly quests")
-@commands.guild_only()
-async def quest_weekly(ctx: commands.Context):
-    await show_quests(ctx, "week")
 
 
-@quest_group.command(name="achievements", description="Lifetime goals with big rewards")
-@commands.guild_only()
-async def quest_achievements(ctx: commands.Context):
-    await show_quests(ctx, "all")
 
 
-@quest_group.command(name="claim", description="Claim every finished quest")
-@commands.guild_only()
-async def quest_claim(ctx: commands.Context):
-    await ctx.send(st(claim_quests(ctx.guild.id, ctx.author.id)))
 
 
-@quest_group.command(name="reroll", description="Swap one daily quest (once a day, costs coins)")
-@app_commands.describe(number="Which daily quest: 1, 2 or 3")
-@commands.guild_only()
-async def quest_reroll(ctx: commands.Context, number: int):
-    guild_id, user_id, period = ctx.guild.id, ctx.author.id, quest_period("day")
-    ids = assigned_quests(guild_id, user_id, "day")
-    if not 1 <= number <= len(ids):
-        return await ctx.send(st(f"Choose a quest number from 1 to {len(ids)}."), ephemeral=True)
-    old = ids[number - 1]
-    if quest_claimed(guild_id, user_id, period, old):
-        return await ctx.send(st("That quest is already claimed."), ephemeral=True)
-    if run_sql("SELECT 1 FROM quest_rerolls WHERE guild_id=? AND user_id=? AND period=?", guild_id, user_id, period):
-        return await ctx.send(st("You already used your reroll today."), ephemeral=True)
-    wallet(guild_id, user_id)
-    if not take_coins(guild_id, user_id, REROLL_COST):
-        return await ctx.send(st(no_coins_text(REROLL_COST)), ephemeral=True)
-    choices = [q for q in DAILY_QUESTS if q not in ids and not quest_claimed(guild_id, user_id, period, q)]
-    new = random.choice(choices)
-    run_sql("INSERT INTO quest_rerolls VALUES (?, ?, ?)", guild_id, user_id, period)
-    run_sql("UPDATE quest_assigned SET quest=? WHERE guild_id=? AND user_id=? AND period=? AND quest=?",
-            new, guild_id, user_id, period, old)
-    await ctx.send(st(f"New quest: **{DAILY_QUESTS[new][3]}** (cost {REROLL_COST} coins)."))
 
 
-@quest_group.command(name="top", description="Members who finished the most quests")
-@commands.guild_only()
-async def quest_top(ctx: commands.Context):
-    rows = run_sql("SELECT user_id, COUNT(*) AS total FROM quest_claims WHERE guild_id=? GROUP BY user_id "
-                   "ORDER BY total DESC LIMIT 10", ctx.guild.id)
-    lines = [f"**{n}.** <@{user}> {total} quests" for n, (user, total) in enumerate(rows, 1)]
-    await ctx.send(embed=game_card("Quest Leaderboard", "\n".join(lines) or "Nobody has finished a quest yet.", "crown"),
-                   allowed_mentions=NO_PINGS)
 
 
 # ---------------- Economy ----------------
@@ -9781,7 +9216,6 @@ async def gather(ctx: commands.Context, action: str, verb: str, icon: str):
     table = LOOT_TABLES[action]
     item = random.choices(list(table), weights=[chance for _, chance in table.values()])[0]
     add_loot(ctx.guild.id, ctx.author.id, item)
-    quest_event(ctx.guild.id, ctx.author.id, **{action: 1})
     await eco_card(ctx, action.title(), f"{ctx.author.mention} {verb} **{item}** (worth {table[item][0]} coins).\n"
                    "Use **eco sell** to turn loot into coins.", ni(action, icon))
 
@@ -9809,7 +9243,6 @@ async def eco_work(ctx: commands.Context):
     start_cooldown(ctx.guild.id, ctx.author.id, "work")
     pay = random.randint(40, 90)
     add_coins(ctx.guild.id, ctx.author.id, pay)
-    quest_event(ctx.guild.id, ctx.author.id, work=1, earn=pay)
     await eco_card(ctx, "Work", f"{ctx.author.mention} {random.choice(JOBS)} and earned **{pay}** coins.", ni("work", "staff"))
 
 
@@ -9840,7 +9273,6 @@ async def eco_beg(ctx: commands.Context):
     got = random.choice([0, 0, random.randint(1, 20), random.randint(1, 20), random.randint(1, 20)])
     if got:
         add_coins(ctx.guild.id, ctx.author.id, got)
-        quest_event(ctx.guild.id, ctx.author.id, earn=got)
     text = f"A kind traveller gave you **{got}** coins." if got else "Everyone walked past. You got nothing."
     await eco_card(ctx, "Beg", text, "sponsor")
 
@@ -9855,7 +9287,6 @@ async def eco_crime(ctx: commands.Context):
     if random.random() < 0.55:
         got = random.randint(80, 200)
         add_coins(ctx.guild.id, ctx.author.id, got)
-        quest_event(ctx.guild.id, ctx.author.id, earn=got)
         text = f"The plan worked. You got **{got}** coins."
     else:
         fine = min(coins, random.randint(50, 120))
@@ -9982,7 +9413,6 @@ async def eco_sell(ctx: commands.Context, *, item: Optional[str] = None):
         run_sql("DELETE FROM loot WHERE guild_id=? AND user_id=? AND item=?", guild_id, user_id, name)
         count, total = count + qty, total + LOOT_PRICES.get(name, 0) * qty
     add_coins(guild_id, user_id, total)
-    quest_event(guild_id, user_id, sell=count, earn=total)
     await ctx.send(st(f"You sold {count} item(s) for **{total}** coins."))
 
 
@@ -10013,179 +9443,18 @@ async def eco_take(ctx: commands.Context, member: discord.Member, amount: int):
     await change_coins(ctx, member, amount, False)
 
 
-# ---------------- New games ----------------
-class HighLowView(GameView):
-    def __init__(self, user_id: int, guild_id: int, bet: int):
-        super().__init__([user_id], timeout=60)
-        self.user_id, self.guild_id, self.bet = user_id, guild_id, bet
-        self.number, self.pot, self.streak, self.done = random.randint(1, 13), float(bet), 0, False
-        self.buttons = {}
-        for key, label, style in (("high", "Higher", discord.ButtonStyle.primary), ("low", "Lower", discord.ButtonStyle.primary),
-                                  ("cash", "Cash Out", discord.ButtonStyle.success)):
-            button = discord.ui.Button(label=label, style=style)
-            button.callback = self.make_callback(key)
-            self.buttons[key] = button
-            self.add_item(button)
-        self.refresh_buttons()
-
-    def make_callback(self, key: str):
-        async def callback(interaction: discord.Interaction):
-            if self.done:
-                return await say(interaction, "This game is over.")
-            result = self.cash_out() if key == "cash" else self.guess(key == "high")
-            await interaction.response.edit_message(embed=self.embed(result), view=self)
-        return callback
-
-    def refresh_buttons(self):
-        self.buttons["high"].disabled = self.done or self.number == 13
-        self.buttons["low"].disabled = self.done or self.number == 1
-        self.buttons["cash"].disabled = self.done or not self.streak
-
-    def guess(self, higher: bool) -> str:
-        """The next card is never the same as the current one. Payouts follow the real odds, minus 5%."""
-        chance = (13 - self.number if higher else self.number - 1) / 12
-        if not chance:
-            return "Pick the other direction."
-        new = random.choice([n for n in range(1, 14) if n != self.number])
-        right = new > self.number if higher else new < self.number
-        self.number = new
-        if not right:
-            self.done = True
-            result = f"Wrong! You lost {self.bet} coins."
-            game_done(self.guild_id, self.user_id, False)
-        else:
-            self.pot = min(self.bet * 20.0, self.pot * max(1.0, 0.95 / chance))
-            self.streak += 1
-            if self.pot >= self.bet * 20:
-                return self.cash_out()
-            result = "Correct! Keep going or cash out."
-        if self.done:
-            self.stop()
-        self.refresh_buttons()
-        return result
-
-    def cash_out(self) -> str:
-        if self.done:
-            return "This game is over."
-        self.done = True
-        payout = int(self.pot)
-        add_coins(self.guild_id, self.user_id, payout)
-        game_done(self.guild_id, self.user_id, payout > self.bet, max(0, payout - self.bet))
-        self.stop()
-        self.refresh_buttons()
-        return f"You cashed out **{payout}** coins."
-
-    def embed(self, result: str = "") -> discord.Embed:
-        text = (f"**Card:** `{CARD_NAMES.get(self.number, self.number)}`  (A is low, K is high)\n"
-                f"**Bet:** {self.bet} | **Pot:** {int(self.pot)} | **Streak:** {self.streak}\n{result}")
-        return game_card("Higher or Lower", text, "sponsor")
-
-    async def on_timeout(self):
-        if not self.done:
-            if self.streak:
-                self.cash_out()
-            else:  # never played: return the bet
-                self.done = True
-                add_coins(self.guild_id, self.user_id, self.bet)
-        for item in self.children:
-            item.disabled = True
-        if self.message:
-            try:
-                await self.message.edit(embed=self.embed("Time is up. Your coins were returned to your wallet."), view=self)
-            except discord.HTTPException:
-                pass
 
 
-@server_command("highlow", "Guess if the next card is higher or lower", aliases=["hl"])
-@app_commands.describe(bet="Coins to bet, 1 to 1000")
-async def highlow(ctx: commands.Context, bet: int = 20):
-    if not 1 <= bet <= 1000:
-        return await ctx.send(st("Choose a bet from 1 to 1000 coins."), ephemeral=True)
-    wallet(ctx.guild.id, ctx.author.id)
-    if not take_coins(ctx.guild.id, ctx.author.id, bet):
-        return await ctx.send(st(no_coins_text(bet)), ephemeral=True)
-    view = HighLowView(ctx.author.id, ctx.guild.id, bet)
-    view.message = await ctx.send(embed=view.embed("Is the next card higher or lower?"), view=view)
 
 
-@server_command("dice", "Roll two dice against me for coins")
-@app_commands.describe(bet="Coins to bet, 1 to 1000")
-async def dice_duel(ctx: commands.Context, bet: int = 20):
-    if not 1 <= bet <= 1000:
-        return await ctx.send(st("Choose a bet from 1 to 1000 coins."), ephemeral=True)
-    wallet(ctx.guild.id, ctx.author.id)
-    if not take_coins(ctx.guild.id, ctx.author.id, bet):
-        return await ctx.send(st(no_coins_text(bet)), ephemeral=True)
-    mine = [random.randint(1, 6), random.randint(1, 6)]
-    theirs = [random.randint(1, 6), random.randint(1, 6)]
-    if sum(mine) > sum(theirs):
-        payout, result = bet * 2, f"You win {bet} coins!"
-    elif sum(mine) == sum(theirs):
-        payout, result = bet, "Draw. Your bet was returned."
-    else:
-        payout, result = 0, f"I win. You lost {bet} coins."
-    if payout:
-        add_coins(ctx.guild.id, ctx.author.id, payout)
-    game_done(ctx.guild.id, ctx.author.id, payout > bet, max(0, payout - bet))
-    await ctx.send(embed=game_card("Dice Duel", f"**You:** {mine[0]} + {mine[1]} = {sum(mine)}\n"
-                                   f"**Me:** {theirs[0]} + {theirs[1]} = {sum(theirs)}\n{result}\n"
-                                   f"Balance: **{wallet(ctx.guild.id, ctx.author.id)[0]}**", "roleplay"))
 
 
-MATH_REWARD = 15
 
 
-def math_question() -> tuple:
-    op = random.choice("+-x")
-    if op == "x":
-        a, b = random.randint(3, 12), random.randint(3, 12)
-        answer = a * b
-    else:
-        a, b = random.randint(12, 99), random.randint(12, 99)
-        answer = a + b if op == "+" else a - b
-    options = {answer}
-    while len(options) < 4:
-        options.add(answer + random.choice([-12, -10, -2, -1, 1, 2, 10, 12]))
-    return f"{a} {op} {b}", answer, random.sample(sorted(options), 4)
 
 
-class MathView(GameView):
-    def __init__(self, user_id: int, guild_id: int, question: str, answer: int, options: list):
-        super().__init__([user_id], timeout=15)
-        self.user_id, self.guild_id, self.question, self.answer, self.done = user_id, guild_id, question, answer, False
-        for option in options:
-            button = discord.ui.Button(label=str(option), style=discord.ButtonStyle.secondary)
-            button.callback = self.make_callback(option)
-            self.add_item(button)
-
-    def make_callback(self, choice: int):
-        async def callback(interaction: discord.Interaction):
-            if self.done:
-                return await say(interaction, "This game is over.")
-            self.done = True
-            self.stop()
-            for item in self.children:
-                item.disabled = True
-            right = choice == self.answer
-            if right:
-                add_coins(self.guild_id, self.user_id, MATH_REWARD)
-                result = f"Correct! You earned {MATH_REWARD} coins."
-            else:
-                result = f"Wrong. The answer was **{self.answer}**."
-            game_done(self.guild_id, self.user_id, right, MATH_REWARD if right else 0, math_win=int(right))
-            await interaction.response.edit_message(
-                embed=game_card("Math Race", f"**{self.question}**\n{result}", "bughunter"), view=self)
-        return callback
 
 
-@server_command("mathrace", "Solve a sum in 15 seconds for coins", aliases=["math"])
-async def mathrace(ctx: commands.Context):
-    if await on_cooldown(ctx, "mathrace"):
-        return
-    start_cooldown(ctx.guild.id, ctx.author.id, "mathrace")
-    question, answer, options = math_question()
-    view = MathView(ctx.author.id, ctx.guild.id, question, answer, options)
-    view.message = await ctx.send(embed=game_card("Math Race", f"# {question}\nYou have 15 seconds.", "bughunter"), view=view)
 
 
 # ---------------- Triggers (automatic replies) ----------------
@@ -12231,19 +11500,12 @@ HELP_PAGES = {
         ("pat", "<@user>", "Pat"), ("highfive", "<@user>", "High five"), ("joke", "", "Random joke"),
         ("fact", "", "Random fact"), ("truth", "", "Truth question"), ("dare", "", "Dare"), ("riddle", "", "Riddle"),
         ("wouldyourather", "", "Vote game"), ("reverse", "<text>", "Reverse text"), ("mock", "<text>", "Mocking text")]),
-    "Games": ("\U0001F3AE", [
-        ("rps", "", "Rock paper scissors"), ("tictactoe", "[@user]", "Tic-tac-toe, or play me"),
-        ("trivia", "", "Trivia for coins"), ("hangman", "", "Guess the word"), ("guess", "", "Guess my number"),
-        ("blackjack", "[bet]", "Blackjack with coins"), ("slots", "[bet]", "Slot machine"),
-        ("gamble", "<bet> <heads|tails>", "Coin flip bet"), ("daily", "", "Claim daily coins"),
-        ("balance", "[@user]", "Show coins"), ("leaderboard", "", "Richest members"),
-        ("highlow", "[bet]", "Higher or lower"), ("dice", "[bet]", "Dice duel"), ("mathrace", "", "Quick sums for coins")]),
     "Greet": ("\U0001F44B", [
         ("greetset", "", "Welcome, leave and boost menu"), ("greettest", "[welcome|leave|boost]", "Send a test message"),
         ("greetoff", "[welcome|leave|boost]", "Turn a message off")]),
     "Recruiting": ("\U0001F91D", [
         ("recruitset", "", "Recruit message menu"), ("recruiter", "<@role>", "Recruiter role"),
-        ("recruit", "<@user>", "Recruit member"), ("recruit", "tag: <tag> role: <@role>", "Tag and recruit role"),
+        ("recruit", "<@user> | tag: <tag> role: <@role>", "Recruit a member, or set tag and role"),
         ("unrecruit", "<@user>", "Remove team role and tag, and one recruit"),
         ("recruitboard", "", "Top recruiters: daily, 3 days, weekly, monthly")]),
     "Setup": ("\u2699\uFE0F", [
@@ -12277,10 +11539,8 @@ HELP_PAGES = {
         ("eco sell", "[item]", "Sell loot"), ("eco bank", "[@user]", "Bank balance"), ("eco deposit", "<amount|all>", "Save coins"),
         ("eco withdraw", "<amount|all>", "Take coins out"), ("eco pay", "<@user> <amount>", "Send coins"),
         ("eco give", "<@user> <amount>", "Admin: add coins"), ("eco take", "<@user> <amount>", "Admin: remove coins"),
-        ("eco robbing", "<on|off>", "Admin: allow robbing")]),
-    "Quests": ("\U0001F4DC", [
-        ("quest", "", "Daily quests"), ("quest weekly", "", "Weekly quests"), ("quest achievements", "", "Lifetime goals"),
-        ("quest claim", "", "Collect rewards"), ("quest reroll", "<1-3>", "Swap a daily quest"), ("quest top", "", "Quest leaders")]),
+        ("eco robbing", "<on|off>", "Admin: allow robbing"),
+        ("daily", "", "Claim daily coins"), ("balance", "[@user]", "Show coins"), ("leaderboard", "", "Richest members")]),
     "Triggers": ("\u26A1", [
         ("trigger", "", "List triggers"), ("trigger add", "<trigger> | <response>", "Add auto reply (sent as a card)"),
         ("trigger edit", "<trigger> | <response>", "Change reply"), ("trigger remove", "<phrase>", "Delete"),
@@ -12384,9 +11644,9 @@ ALL_PAGE = "All Categories"
 PAGE_ICONS = {
     ALL_PAGE: "gears", "General": "friends", "Moderation": "moderation", "Tickets": "ticket", "Fun": "TADAA",
     "Greet": "greet", "Recruiting": "friends", "Setup": "developer", "AI": "automod",
-    "Mod Tools": "moderation", "Games": "TADAA",
+    "Mod Tools": "moderation",
     "Community": "friends", "Utility": "gears", "Panels": "reactionrole", "Economy": "vip", "Music": "music",
-    "Quests": "TADAA", "Triggers": "automod", "Tools": "developer", "Owner": "crown", "Antinuke": "security", "DM": "greet",
+    "Triggers": "automod", "Tools": "developer", "Owner": "crown", "Antinuke": "security", "DM": "greet",
     "Server Tools": "gears", "Server Setup": "gears", "Auto Roles": "reactionrole",
 }
 HELP_FOOTER = "All commands also work with /\nMade by @shivamnvrdie.exe"
@@ -12399,10 +11659,10 @@ def total_commands() -> int:
 CATEGORY_INFO = {
     "General": "Help, ping, info and invites", "Moderation": "Ban, kick, timeout, warn, purge",
     "Mod Tools": "Extra moderation and lockdown tools", "Tickets": "Support panel and ticket tools",
-    "Fun": "Jokes, ratings and small fun commands", "Games": "Play games with friends", "Greet": "Welcome, leave and boost messages",
+    "Fun": "Jokes, ratings and small fun commands", "Greet": "Welcome, leave and boost messages",
     "Recruiting": "Recruits, board and server tag", "Setup": "Server setup menus", "AI": "Chat and image AI",
     "Community": "Polls, suggestions and events", "Utility": "Handy tools", "Panels": "Roles, verify, rules and voice panels",
-    "Economy": "Coins, shop and bank", "Quests": "Daily and weekly quests", "Triggers": "Type this, get that reply",
+    "Economy": "Coins, shop and bank", "Triggers": "Type this, get that reply",
     "Tools": "Extra bot tools", "Music": "Play songs in voice", "Server Setup": "Levels, birthdays, stickies and stats",
     "Auto Roles": "Roles for new members", "Antinuke": "Raid and nuke protection", "DM": "Direct message tools",
     "Owner": "Bot owner commands", "Server Tools": "Server information and management",
@@ -12428,47 +11688,36 @@ def help_home_embed(prefix: str) -> discord.Embed:
     return embed
 
 
-CMD_HINTS = (  # word in a command name -> emoji_pack name (first free one wins)
-    ("unlock", "unlock"), ("lock", "lock"), ("unmute", "speaker"), ("mute", "mute"), ("ban", "hammer"), ("kick", "boot"),
-    ("warn", "warning"), ("purge", "trash"), ("clear", "trash"), ("delete", "trash"), ("ticket", "ticket"), ("help", "question"),
-    ("ping", "ping"), ("info", "info"), ("invite", "arrow_blue"), ("role", "ribbon"), ("nick", "pencil"), ("rename", "pencil"),
-    ("avatar", "image"), ("banner", "image"), ("user", "user"), ("member", "friends"), ("server", "home"), ("coin", "coin"),
-    ("bal", "money"), ("bank", "bank"), ("shop", "cart"), ("buy", "cart"), ("daily", "sun"), ("play", "note"),
-    ("music", "disc"), ("level", "chart"), ("rank", "trophy"), ("search", "search"), ("emoji", "sparkle"),
-    ("time", "clock"), ("poll", "chart"), ("giveaway", "giveaway"), ("bot", "robot"), ("ai", "robot"),
-)
 
 
-CMD_EMOJI = dict(pair.split("=") for pair in """
-dmall=dm_all dmallwhitelist=dm_list dmallwhitelist_add=dm_add dmallwhitelist_remove=dm_remove greetset=greet greettest=greet_test greetoff=greet_off
-ban=ban unban=unban tempban=tempban softban=softban banlist=page banwhitelist=shield kick=boot mute=mute unmute=speaker warn=warning warnings=page clearwarns=trash delwarn=minus
-purge=purge purgebots=robot purgeuser=user nuke=nuke lock=lock unlock=unlock lockdown=lockdown unlockdown=key hide=hide unhide=unhide slowmode=snail promote=promote demote=demote
-maxpromote=crown maxdemote=flag modlogs=logs modpanel=wrench note=pencil nick=nick addrole=plus removerole=minus massrole=users temprole=clock vckick=boot vcmove=move vcmute=mute vcunmute=mic
-8ball=ball hug=hug pat=heart slap=slap highfive=sparkle joke=joke fact=fact truth=truth dare=dare riddle=riddle mock=mock reverse=reverse choose=target rate=star ship=heart_p howgay=chart wouldyourather=question
-rps=gamepad tictactoe=menu trivia=brain hangman=hangman guess=search blackjack=cards slots=slots gamble=coinflip coinflip=coin daily=sun balance=money leaderboard=trophy highlow=level dice=dice roll=dice mathrace=math
-eco_work=work eco_fish=fish eco_mine=mine eco_hunt=hunt eco_rob=rob eco_crime=warning eco_beg=beg eco_bag=bag inventory=bag eco_sell=sell shop=cart eco_deposit=deposit eco_withdraw=withdraw eco_pay=pay eco_give=gift_gold eco_bank=bank
-play=play pause=pause resume=resume skip=skip stop=stop queue=queue volume=volume nowplaying=disc soundtest=speaker
-help=question ping=ping avatar=image servericon=server userinfo=id botinfo=robot roleinfo=role channelinfo=info serverstats=chart calc=math timestamp=clock afk=afk snipe=snipe remind=remind profile=user invites=envelope
-recruit=recruit unrecruit=dm_remove recruiter=ribbon recruitset=pencil recruitboard=board suggest=idea report=report feedback=chat poll-create=poll event-create=event giveaway-panel=giveaway
-embed=embed embed-builder=embed card-builder=image announce=mega announceset=bell color-roles=color verify-panel=verify rules-panel=rules apply-panel=apply vc-panel=mic role-menu=menu reaction-roles=ribbon interface=speaker
-level=level birthday=cake sticky=pin quest=quest quest_claim=gift_red quest_reroll=reroll quest_top=trophy quest_weekly=event trigger=comet ai=brain ai_chat=chat ai_image=ai_image ai_true=on ai_false=off
-ticketsetup=ticket ticketadd=dm_add ticketremove=dm_remove ticketclaim=verify tos=rules tosset=pencil ratingset=star prefix=key setup=gear settings=wrench dashboard=home logs-config=logs""".split())
-SUB_EMOJI = {"add": "plus", "remove": "minus", "clear": "trash", "list": "page", "set": "pencil", "edit": "pencil", "panel": "menu",
-             "top": "trophy", "reset": "reroll", "info": "info", "enable": "on", "disable": "off", "logs": "logs", "toggle": "on"}
+
+
+
+
 
 
 def cmd_mark(name: str) -> str:
-    """The emoji that suits this command ("" when none does, never a random one)."""
-    words = name.lower().split()
-    key = CMD_EMOJI.get("_".join(words)) or (SUB_EMOJI.get(words[-1]) if len(words) > 1 else None) or CMD_EMOJI.get(words[0])
-    if not key:
-        parts = re.split(r"[ \-_]", name.lower())
-        key = next((icon for word, icon in CMD_HINTS if any(w.startswith(word) for w in parts)), None)
-    return PACK.get(key or "", "")
+    """The emoji of this command. Every command has its own, so a page never shows one twice."""
+    key = "cmd_" + name.lower().replace(" ", "_")
+    if key in PACK:
+        return PACK[key]
+    names = sorted({x[0].lower().replace(" ", "_") for _, items in HELP_PAGES.values() for x in items})
+    missing = [n for n in names if "cmd_" + n not in PACK]  # new commands borrow a spare icon each
+    spare = [PACK[k] for k in sorted(PACK) if k.startswith("x_")]
+    short = key[4:]
+    return spare[missing.index(short) % len(spare)] if spare and short in missing else ""
 
 
 def command_marks(names: list) -> list:
-    return [cmd_mark(name) or arrow() for name in names]
+    used, marks = set(), []
+    spare = [PACK[k] for k in sorted(PACK) if k.startswith("x_")]
+    for name in names:
+        mark = cmd_mark(name)
+        if not mark or mark in used:
+            mark = next((m for m in spare if m not in used), arrow())
+        used.add(mark)
+        marks.append(mark)
+    return marks
 
 
 def help_chunks(page: str, prefix: str) -> list:
@@ -12556,10 +11805,9 @@ HELP_TAGLINE = "Your all-in-one bot for security, moderation, music, tickets and
 HELP_MODULES = [
     ("Antinuke", "antinuke", "\U0001F6E1️", "Raid and nuke protection", ["Antinuke"]),
     ("Moderation", "moderation", "\U0001F528", "Ban, kick, mute, warn, purge and lockdown", ["Moderation", "Mod Tools"]),
-    ("Automations", "automations", "⚡", "Triggers, quests and auto replies", ["Triggers", "Quests"]),
+    ("Automations", "automations", "⚡", "Triggers and auto replies", ["Triggers"]),
     ("Auto Roles", "autoroles", "\U0001F3AD", "Roles for new members and temp roles", ["Auto Roles"]),
     ("Fun", "fun", "\U0001F389", "Jokes, ratings and small fun commands", ["Fun"]),
-    ("Games", "games", "\U0001F3AE", "Play games with friends", ["Games"]),
     ("General", "general", "\U0001F4CC", "Help, ping, info and handy tools", ["General", "Utility"]),
     ("Community", "community", "\U0001F381", "Polls, suggestions, events and giveaways", ["Community"]),
     ("Economy", "economy", "\U0001FA99", "Coins, shop, bank and work", ["Economy"]),
@@ -12585,8 +11833,10 @@ def help_modules() -> list:
     out = []
     for name, key, fb, line, pages in HELP_MODULES:
         entries = [(p, x) for p in pages if p in HELP_PAGES for x in HELP_PAGES[p][1]]
-        if entries:
-            out.append({"name": name, "key": key, "fb": fb, "line": line, "entries": entries})
+        parts = [entries[i:i + 28] for i in range(0, len(entries), 28)]  # long modules get several pages
+        for number, part in enumerate(parts, 1):
+            title = f"{name} {number}" if len(parts) > 1 else name
+            out.append({"name": title, "key": key, "fb": fb, "line": line, "entries": part})
     known = {p for m in HELP_MODULES for p in m[4]}
     for page, (icon, items) in HELP_PAGES.items():  # a page nobody listed still shows up
         if page not in known and items:
@@ -12629,10 +11879,12 @@ def mod_text(mod: dict, prefix: str, mods: list, bot_user) -> str:
     links = help_links(bot_user)
     if links:
         lines.append(links)
+    every = [n for _, names in mod_sections(mod) for n in names]
+    marks = dict(zip(every, command_marks(every)))
     for title, names in mod_sections(mod):
-        lines.append(f"\n**{title}**\n" + " ".join(f"`{n}`" for n in names))
+        lines.append(f"\n**{title}**\n" + "  ".join(f"{marks[n]} `{n}`" for n in names))
     lines.append(f"\n-# Use `{prefix}help <command>` to search · all commands also work with /")
-    return "\n".join(lines)[:3600]
+    return fit("\n".join(lines), 3900)
 
 
 def help_invite_url() -> str:
@@ -13878,10 +13130,10 @@ async def emojiload_command(ctx: commands.Context):
 
 @bot.command(name="emojiclean")
 async def emojiclean_command(ctx: commands.Context, confirm: str = ""):
-    """Owner only: deletes every old application emoji (everything that is not a shvam_ emoji)."""
+    """Owner only: deletes every old application emoji (everything that is not an ic_ emoji)."""
     if not is_bot_owner(ctx.author.id):
         return
-    old = [x for x in await bot.fetch_application_emojis() if not x.name.lower().startswith("shvam_")]
+    old = [x for x in await bot.fetch_application_emojis() if not x.name.lower().startswith("ic_")]
     if confirm.lower() != "confirm":
         return await ctx.send(f"{len(old)} old emojis would be deleted. Run `{ctx.clean_prefix}emojiclean confirm` to delete them.")
     done = 0
@@ -13977,8 +13229,71 @@ async def migratedb_command(ctx: commands.Context, *, path: str = ""):
 # ---------------- !sk: hidden owner commands (not in help, no slash command) ----------------
 HELP_PAGES.pop("Owner", None)
 SK_COMMANDS = {"botowner": "botowner [add|remove @user]",
-               "dbinfo": "dbinfo", "migratedb": "migratedb [file]"}
+               "dbinfo": "dbinfo", "migratedb": "migratedb [file]",
+               "db": "db download"}
 NOPREFIX_NEVER.add("sk")
+
+
+def export_database() -> bytes:
+    """A zip with a SQLite copy of the data. The first bot includes the data of every extra bot."""
+    import glob
+    import sqlite3
+    out = io.BytesIO()
+    with tempfile.TemporaryDirectory() as folder, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as archive:
+        if USING_PG:
+            connection = psycopg2.connect(DATABASE_URL, connect_timeout=10)
+            try:
+                with connection.cursor() as cur:
+                    cur.execute("SELECT table_schema, table_name FROM information_schema.tables "
+                                "WHERE table_type = 'BASE TABLE' AND table_schema NOT IN ('pg_catalog', 'information_schema')")
+                    tables = cur.fetchall()
+                    own = f"bot_{int(BOT_CHILD)}" if BOT_CHILD else "public"
+                    for schema, table in tables:
+                        if schema != own and (BOT_CHILD or not re.fullmatch(r"bot_\d+", schema)):
+                            continue
+                        cur.execute(f'SELECT * FROM "{schema}"."{table}"')
+                        columns = ", ".join(f'"{c[0]}"' for c in cur.description)
+                        marks = ", ".join("?" * len(cur.description))
+                        rows = [[v if v is None or isinstance(v, (int, float, str, bytes)) else str(v) for v in row]
+                                for row in cur.fetchall()]
+                        copy_db = sqlite3.connect(os.path.join(folder, f"{'bot' if schema == 'public' else schema}.db"))
+                        with copy_db:
+                            copy_db.execute(f'CREATE TABLE "{table}" ({columns})')
+                            copy_db.executemany(f'INSERT INTO "{table}" VALUES ({marks})', rows)
+                        copy_db.close()
+            finally:
+                connection.close()
+        else:
+            paths = [DB_PATH] if BOT_CHILD else [DB_PATH, *glob.glob(os.path.join(os.path.dirname(DB_PATH), "bot_*.db"))]
+            for path in paths:
+                source = sqlite3.connect(path)
+                target = sqlite3.connect(os.path.join(folder, os.path.basename(path)))
+                source.backup(target)
+                source.close()
+                target.close()
+        for name in sorted(os.listdir(folder)):
+            archive.write(os.path.join(folder, name), name)
+    return out.getvalue()
+
+
+async def send_database(ctx: commands.Context):
+    if ctx.author.id != BOT_OWNER_ID:  # the main owner only, not added owners
+        return
+    try:
+        data = await asyncio.to_thread(export_database)
+        part_size = 8 * 1024 * 1024
+        parts = [data[i:i + part_size] for i in range(0, len(data), part_size)]
+        stamp = f"{datetime.now(timezone.utc):%Y%m%d-%H%M}"
+        for number, part in enumerate(parts, 1):
+            name = f"database-{stamp}.zip" + (f".{number:03d}" if len(parts) > 1 else "")
+            await ctx.author.send(f"Database backup, file {number} of {len(parts)}. Keep it private.",
+                                  file=discord.File(io.BytesIO(part), filename=name))
+        await ctx.message.add_reaction("\u2705")
+    except discord.Forbidden:
+        await ctx.send(st("I could not DM you. Open your DMs and try again."), delete_after=10)
+    except Exception as error:
+        print(f"Database export failed: {error!r}")
+        await ctx.send(st("The database export failed. Check the console."), delete_after=10)
 
 
 @bot.command(name="sk", hidden=True)
@@ -13986,7 +13301,9 @@ async def sk_command(ctx: commands.Context, *, rest: str = ""):
     if not is_bot_owner(ctx.author.id):
         return  # stays silent, so nobody learns the command exists
     words = rest.split(maxsplit=1)
-    if words and words[0].lower() in SK_COMMANDS:
+    if rest.lower().split() == ["db", "download"]:
+        return await send_database(ctx)
+    if words and words[0].lower() in SK_COMMANDS and words[0].lower() != "db":
         message = copy.copy(ctx.message)
         message.content = f"{ctx.prefix}{words[0].lower()} {words[1] if len(words) > 1 else ''}".strip()
         return await bot.process_commands(message)
@@ -14008,4 +13325,10 @@ watch_hot_tables()  # after every table has been created
 
 if not TOKEN:
     raise SystemExit("Set the DISCORD_TOKEN environment variable first.")
-bot.run(TOKEN)
+try:
+    bot.run(TOKEN)
+except (discord.LoginFailure, discord.PrivilegedIntentsRequired) as error:
+    if not BOT_CHILD:
+        raise
+    print(f"Bot TOKEN_{BOT_CHILD}: {error}")
+    raise SystemExit(78)
