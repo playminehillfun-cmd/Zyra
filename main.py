@@ -11793,7 +11793,7 @@ def help_search(query: str, prefix: str) -> str:
     if not hits:
         return f"No command found for **{discord.utils.escape_markdown(query[:50])}**. Try another word."
     more = f"\n-# +{len(hits) - 20} more, try a longer word" if len(hits) > 20 else ""
-    return "\n".join(f"{m} {h}" for m, h in zip(command_marks(names[:20]), hits)) + more
+    return "\n".join(hits[:20]) + more
 
 
 # ---------------- Help (Xyraa style: home page + numbered module pages) ----------------
@@ -11804,7 +11804,8 @@ HELP_TAGLINE = "Your all-in-one bot for security, moderation, music, tickets and
 # (module name, emoji_pack key, fallback emoji, short line, [HELP_PAGES it shows])
 HELP_MODULES = [
     ("Antinuke", "antinuke", "\U0001F6E1️", "Raid and nuke protection", ["Antinuke"]),
-    ("Moderation", "moderation", "\U0001F528", "Ban, kick, mute, warn, purge and lockdown", ["Moderation", "Mod Tools"]),
+    ("Moderation", "moderation", "", "Ban, kick, mute, warn, purge and lockdown", ["Moderation"]),
+    ("Mod Tools", "moderation", "", "Extra moderation and utility tools", ["Mod Tools"]),
     ("Automations", "automations", "⚡", "Triggers and auto replies", ["Triggers"]),
     ("Auto Roles", "autoroles", "\U0001F3AD", "Roles for new members and temp roles", ["Auto Roles"]),
     ("Fun", "fun", "\U0001F389", "Jokes, ratings and small fun commands", ["Fun"]),
@@ -11816,7 +11817,9 @@ HELP_MODULES = [
     ("Panels & Voice", "panels", "\U0001F4CB", "Roles, verify, rules and voice panels", ["Panels"]),
     ("Greet", "greet", "\U0001F44B", "Welcome, leave, boost and DM messages", ["Greet", "DM"]),
     ("Recruiting", "recruiting", "\U0001F91D", "Recruits, board and server tag", ["Recruiting"]),
-    ("Server Setup", "setup", "⚙️", "Setup menus, levels, birthdays and stats", ["Setup", "Server Setup", "Server Tools"]),
+    ("Setup Menus", "setup", "", "Server setup menus", ["Setup"]),
+    ("Server Setup", "setup", "", "Levels, birthdays, stickies and stats", ["Server Setup"]),
+    ("Server Tools", "setup", "", "Server information and management", ["Server Tools"]),
     ("AI & Tools", "ai", "\U0001F916", "Chat and image AI, extra tools", ["AI", "Tools"]),
     ("Owner", "owner", "\U0001F451", "Bot owner commands", ["Owner"]),
 ]
@@ -11833,10 +11836,8 @@ def help_modules() -> list:
     out = []
     for name, key, fb, line, pages in HELP_MODULES:
         entries = [(p, x) for p in pages if p in HELP_PAGES for x in HELP_PAGES[p][1]]
-        parts = [entries[i:i + 28] for i in range(0, len(entries), 28)]  # long modules get several pages
-        for number, part in enumerate(parts, 1):
-            title = f"{name} {number}" if len(parts) > 1 else name
-            out.append({"name": title, "key": key, "fb": fb, "line": line, "entries": part})
+        if entries:  # one module per name, never numbered copies
+            out.append({"name": name, "key": key, "fb": fb, "line": line, "entries": entries})
     known = {p for m in HELP_MODULES for p in m[4]}
     for page, (icon, items) in HELP_PAGES.items():  # a page nobody listed still shows up
         if page not in known and items:
@@ -11846,7 +11847,7 @@ def help_modules() -> list:
 
 
 def mod_icon(mod: dict) -> str:
-    return PACK.get("mod_" + mod["key"]) or ""  # never a default emoji: nothing until the bot emoji is uploaded
+    return ""  # no emojis in the help menu
 
 
 def mod_icon_url(mod: dict, fallback: str) -> str:
@@ -11879,10 +11880,8 @@ def mod_text(mod: dict, prefix: str, mods: list, bot_user) -> str:
     links = help_links(bot_user)
     if links:
         lines.append(links)
-    every = [n for _, names in mod_sections(mod) for n in names]
-    marks = dict(zip(every, command_marks(every)))
     for title, names in mod_sections(mod):
-        lines.append(f"\n**{title}**\n" + "  ".join(f"{marks[n]} `{n}`" for n in names))
+        lines.append(f"\n**{title}**\n" + "  ".join(f"`{n}`" for n in names))
     lines.append(f"\n-# Use `{prefix}help <command>` to search · all commands also work with /")
     return fit("\n".join(lines), 3900)
 
@@ -12032,9 +12031,7 @@ class HelpView(discord.ui.View):
     def select_options(self) -> list:
         options = []
         for i, m in enumerate(self.mods[:25]):
-            mark = PACK.get("mod_" + m["key"])
-            emoji = discord.PartialEmoji.from_str(mark) if mark else None
-            options.append(discord.SelectOption(label=m["name"], value=str(i), description=m["line"][:100], emoji=emoji))
+            options.append(discord.SelectOption(label=m["name"], value=str(i), description=m["line"][:100]))
         return options
 
     def build(self):
@@ -12044,18 +12041,18 @@ class HelpView(discord.ui.View):
         self.add_item(pick)
 
         def add(label, name, callback, row=1):
-            button = discord.ui.Button(label=label, emoji=ui_icon(name), style=discord.ButtonStyle.secondary, row=row)
+            button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, row=row)
             button.callback = callback
             self.add_item(button)
 
         add("Home", "home", self.on_home)
         add("Commands List", "list", self.on_list)
         invite = help_invite_url()
-        link = discord.ui.Button(label="Invite", emoji=ui_icon("invite"), url=invite, row=1) if invite else None
+        link = discord.ui.Button(label="Invite", url=invite, row=1) if invite else None
         if link:
             self.add_item(link)
         if SUPPORT_URL:
-            self.add_item(discord.ui.Button(label="Support", emoji=ui_icon("support"), url=SUPPORT_URL, row=1))
+            self.add_item(discord.ui.Button(label="Support", url=SUPPORT_URL, row=1))
         add("Search", "search", self.on_search)
 
     async def private(self, interaction: discord.Interaction, panel: HelpPanelView):
