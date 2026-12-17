@@ -65,68 +65,7 @@ def load_env_file():
 load_env_file()
 
 
-# ---------------- Many bots from one file ----------------
-# .env:  DISCORD_TOKEN=first bot (as before)   TOKEN_1=...   TOKEN_2=...   (any number)
-# Every extra bot runs as its own process with its own data (schema bot_1, or file bot_1.db).
-def start_extra_bots():
-    import atexit
-    import signal
-    import subprocess
-    if os.getenv("BOT_CHILD"):
-        return  # this process already is one of the extra bots
-    numbered = sorted((int(m.group(1)), value.strip()) for key, value in os.environ.items()
-                      if (m := re.fullmatch(r"token_(\d+)", key, re.I)) and value.strip())
-    main_token = os.getenv("DISCORD_TOKEN", "").strip()
-    if not main_token and numbered:
-        main_token = os.environ["DISCORD_TOKEN"] = numbered[0][1]
-    seen, extras = {main_token}, []
-    for number, token in numbered:
-        if token not in seen:  # the same token twice would log one bot in two times
-            seen.add(token)
-            extras.append((number, token))
-    if not extras:
-        return
-    die_with_parent = None
-    if sys.platform.startswith("linux"):
-        import ctypes
-        libc = ctypes.CDLL(None)
-
-        def die_with_parent():
-            libc.prctl(1, signal.SIGTERM)
-
-    running = {}
-
-    def start(number, token):
-        env = dict(os.environ, DISCORD_TOKEN=token, BOT_CHILD=str(number))
-        return subprocess.Popen([sys.executable, "-u", os.path.abspath(__file__)], env=env, preexec_fn=die_with_parent)
-
-    def watch():
-        waiting = {number: [token, time.time() + i * 5, 15] for i, (number, token) in enumerate(extras)}
-        while True:
-            for number, (token, when, delay) in list(waiting.items()):
-                process = running.get(number)
-                if process is not None:
-                    code = process.poll()
-                    if code is None:
-                        continue
-                    del running[number]
-                    if code == 78:  # bad token or intents off: restarting cannot help
-                        print(f"Bot TOKEN_{number} stopped: check its token and privileged intents.")
-                        del waiting[number]
-                    else:
-                        print(f"Bot TOKEN_{number} stopped (code {code}), restarting in {delay}s")
-                        waiting[number] = [token, time.time() + delay, min(delay * 2, 600)]
-                elif time.time() >= when:
-                    running[number] = start(number, token)
-            time.sleep(3)
-
-    atexit.register(lambda: [p.terminate() for p in list(running.values())])
-    threading.Thread(target=watch, daemon=True).start()
-    print(f"Starting {len(extras)} extra bot(s)")
-
-
-start_extra_bots()
-BOT_CHILD = os.getenv("BOT_CHILD", "")  # "" for the first bot, otherwise the number from TOKEN_<number>
+BOT_CHILD = ""  # one bot per file
 TOKEN = os.getenv("DISCORD_TOKEN")
 
 # ---------------- PostgreSQL layer: lets the old SQLite-style db.execute("... ?") calls run on PostgreSQL ----------------
@@ -391,6 +330,19 @@ def delete_setting(guild_id: int, key: str):
 
 # ---------------- Theme ----------------
 NO_LINE = 0x2B2D31  # Discord dark embed background: the side line of an embed becomes invisible
+
+_embed_init_original = discord.Embed.__init__
+
+
+def _embed_init_hidden_line(self, *args, **kwargs):
+    """Embeds made without a color get the hidden line. A chosen color is kept."""
+    if kwargs.get("color") is None and kwargs.get("colour") is None:
+        kwargs.pop("colour", None)
+        kwargs["color"] = NO_LINE
+    _embed_init_original(self, *args, **kwargs)
+
+
+discord.Embed.__init__ = _embed_init_hidden_line
 
 # Six themes: "ascend" (default, black and white like the Ascend logo), "frwr", "black", "white", "novamochi" and "zyra".
 # To use another, put BOT_THEME=white (or zyra) in .env and restart.
@@ -11793,7 +11745,7 @@ def help_search(query: str, prefix: str) -> str:
     if not hits:
         return f"No command found for **{discord.utils.escape_markdown(query[:50])}**. Try another word."
     more = f"\n-# +{len(hits) - 20} more, try a longer word" if len(hits) > 20 else ""
-    return "\n".join(hits[:20]) + more
+    return "\n".join(f"{m} {h}" for m, h in zip(command_marks(names[:20]), hits)) + more
 
 
 # ---------------- Help (Xyraa style: home page + numbered module pages) ----------------
@@ -11804,8 +11756,8 @@ HELP_TAGLINE = "Your all-in-one bot for security, moderation, music, tickets and
 # (module name, emoji_pack key, fallback emoji, short line, [HELP_PAGES it shows])
 HELP_MODULES = [
     ("Antinuke", "antinuke", "\U0001F6E1️", "Raid and nuke protection", ["Antinuke"]),
-    ("Moderation", "moderation", "", "Ban, kick, mute, warn, purge and lockdown", ["Moderation"]),
-    ("Mod Tools", "moderation", "", "Extra moderation and utility tools", ["Mod Tools"]),
+    ("Moderation", "moderation", "\U0001F528", "Ban, kick, mute, warn, purge and lockdown", ["Moderation"]),
+    ("Mod Tools", "moderation", "\U0001F528", "Extra moderation and utility tools", ["Mod Tools"]),
     ("Automations", "automations", "⚡", "Triggers and auto replies", ["Triggers"]),
     ("Auto Roles", "autoroles", "\U0001F3AD", "Roles for new members and temp roles", ["Auto Roles"]),
     ("Fun", "fun", "\U0001F389", "Jokes, ratings and small fun commands", ["Fun"]),
@@ -11817,9 +11769,9 @@ HELP_MODULES = [
     ("Panels & Voice", "panels", "\U0001F4CB", "Roles, verify, rules and voice panels", ["Panels"]),
     ("Greet", "greet", "\U0001F44B", "Welcome, leave, boost and DM messages", ["Greet", "DM"]),
     ("Recruiting", "recruiting", "\U0001F91D", "Recruits, board and server tag", ["Recruiting"]),
-    ("Setup Menus", "setup", "", "Server setup menus", ["Setup"]),
-    ("Server Setup", "setup", "", "Levels, birthdays, stickies and stats", ["Server Setup"]),
-    ("Server Tools", "setup", "", "Server information and management", ["Server Tools"]),
+    ("Setup Menus", "setup", "\u2699\uFE0F", "Server setup menus", ["Setup"]),
+    ("Server Setup", "setup", "\u2699\uFE0F", "Levels, birthdays, stickies and stats", ["Server Setup"]),
+    ("Server Tools", "setup", "\u2699\uFE0F", "Server information and management", ["Server Tools"]),
     ("AI & Tools", "ai", "\U0001F916", "Chat and image AI, extra tools", ["AI", "Tools"]),
     ("Owner", "owner", "\U0001F451", "Bot owner commands", ["Owner"]),
 ]
@@ -11847,7 +11799,7 @@ def help_modules() -> list:
 
 
 def mod_icon(mod: dict) -> str:
-    return ""  # no emojis in the help menu
+    return PACK.get("mod_" + mod["key"]) or ""  # never a default emoji: nothing until the bot emoji is uploaded
 
 
 def mod_icon_url(mod: dict, fallback: str) -> str:
@@ -11880,8 +11832,10 @@ def mod_text(mod: dict, prefix: str, mods: list, bot_user) -> str:
     links = help_links(bot_user)
     if links:
         lines.append(links)
+    every = [n for _, names in mod_sections(mod) for n in names]
+    marks = dict(zip(every, command_marks(every)))
     for title, names in mod_sections(mod):
-        lines.append(f"\n**{title}**\n" + "  ".join(f"`{n}`" for n in names))
+        lines.append(f"\n**{title}**\n" + "  ".join(f"{marks[n]} `{n}`" for n in names))
     lines.append(f"\n-# Use `{prefix}help <command>` to search · all commands also work with /")
     return fit("\n".join(lines), 3900)
 
@@ -11930,7 +11884,7 @@ def help_command_list(prefix: str, mods: list, requester) -> str:
     return "\n\n".join(lines)[:3900]
 
 
-HELP_COLORS = (0x5865F2, 0x8B5CF6, 0xEC4899, 0xF59E0B, 0x10B981, 0x06B6D4, 0xEF4444, 0x3B82F6, 0xA855F7, 0x14B8A6)
+HELP_COLORS = (NO_LINE,)  # help pages use the hidden line too
 
 
 def help_page_embed(user, prefix: str, mods: list, mode: str, idx: int = 0, search: Optional[str] = None) -> discord.Embed:
@@ -12031,7 +11985,9 @@ class HelpView(discord.ui.View):
     def select_options(self) -> list:
         options = []
         for i, m in enumerate(self.mods[:25]):
-            options.append(discord.SelectOption(label=m["name"], value=str(i), description=m["line"][:100]))
+            mark = PACK.get("mod_" + m["key"])
+            emoji = discord.PartialEmoji.from_str(mark) if mark else None
+            options.append(discord.SelectOption(label=m["name"], value=str(i), description=m["line"][:100], emoji=emoji))
         return options
 
     def build(self):
@@ -12041,18 +11997,18 @@ class HelpView(discord.ui.View):
         self.add_item(pick)
 
         def add(label, name, callback, row=1):
-            button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, row=row)
+            button = discord.ui.Button(label=label, emoji=ui_icon(name), style=discord.ButtonStyle.secondary, row=row)
             button.callback = callback
             self.add_item(button)
 
         add("Home", "home", self.on_home)
         add("Commands List", "list", self.on_list)
         invite = help_invite_url()
-        link = discord.ui.Button(label="Invite", url=invite, row=1) if invite else None
+        link = discord.ui.Button(label="Invite", emoji=ui_icon("invite"), url=invite, row=1) if invite else None
         if link:
             self.add_item(link)
         if SUPPORT_URL:
-            self.add_item(discord.ui.Button(label="Support", url=SUPPORT_URL, row=1))
+            self.add_item(discord.ui.Button(label="Support", emoji=ui_icon("support"), url=SUPPORT_URL, row=1))
         add("Search", "search", self.on_search)
 
     async def private(self, interaction: discord.Interaction, panel: HelpPanelView):
