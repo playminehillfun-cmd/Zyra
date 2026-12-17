@@ -1457,7 +1457,7 @@ class RatingButton(discord.ui.DynamicItem[discord.ui.Button], template=r"rate:(?
 TOS_MAX = 3000
 
 
-def tos_layout(rules: str, opener_id: int, status: Optional[str] = None) -> discord.ui.LayoutView:
+def tos_layout(rules: str, opener_id: int, status: Optional[str] = None, slot: int = 0) -> discord.ui.LayoutView:
     """The TOS card. Without a status it has Accept and Reject buttons; with one it is the final result."""
     embed = card(title="Terms of Service", icon="security", description=fit(rules, TOS_MAX), color=EMBED_COLOR)
     container = embed_to_container(embed)
@@ -1469,24 +1469,24 @@ def tos_layout(rules: str, opener_id: int, status: Optional[str] = None) -> disc
     else:
         container.add_item(discord.ui.TextDisplay(f"<@{opener_id}> read the rules above, then choose an option."))
         layout.add_item(container)
-        layout.add_item(discord.ui.ActionRow(TosButton("accept", opener_id), TosButton("reject", opener_id)))
+        layout.add_item(discord.ui.ActionRow(TosButton("accept", opener_id, slot), TosButton("reject", opener_id, slot)))
     return layout
 
 
-class TosButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tos:(?P<action>accept|reject):(?P<user>\d+)"):
+class TosButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tos:(?P<action>accept|reject):(?P<user>\d+)(?::(?P<slot>\d+))?"):
     """Accept TOS / Reject TOS. Only the person who opened the ticket can press them."""
 
-    def __init__(self, action: str = "accept", user_id: int = 0):
+    def __init__(self, action: str = "accept", user_id: int = 0, slot: int = 0):
         accept = action == "accept"
         super().__init__(discord.ui.Button(
             label="Accept TOS" if accept else "Reject TOS",
             style=discord.ButtonStyle.success if accept else discord.ButtonStyle.danger,
-            custom_id=f"tos:{action}:{user_id}"))
-        self.action, self.user_id = action, user_id
+            custom_id=f"tos:{action}:{user_id}" + (f":{slot}" if slot else "")))
+        self.action, self.user_id, self.slot = action, user_id, slot
 
     @classmethod
     async def from_custom_id(cls, interaction: discord.Interaction, item: discord.ui.Button, match):
-        return cls(match["action"], int(match["user"]))
+        return cls(match["action"], int(match["user"]), int(match["slot"] or 0))
 
     async def callback(self, interaction: discord.Interaction):
         if interaction.user.id != self.user_id:
@@ -1495,7 +1495,7 @@ class TosButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tos:(?P<ac
         row = db.execute("SELECT user_id FROM tickets WHERE channel_id=?", (channel.id,)).fetchone()
         if not row:
             return await say(interaction, "This ticket is not in my records.")
-        rules = (get_setting(guild.id, "tos") or {}).get("text") or "Rules were removed by an admin."
+        rules = tos_text(guild.id, self.slot) or "Rules were removed by an admin."
         cfg = get_setting(guild.id, "ticket") or {}
         if self.action == "accept":
             try:
@@ -1504,14 +1504,14 @@ class TosButton(discord.ui.DynamicItem[discord.ui.Button], template=r"tos:(?P<ac
             except discord.HTTPException:
                 return await say(interaction, "I could not unlock this ticket. Ask staff to check my Manage Channels permission.")
             await interaction.response.edit_message(view=tos_layout(
-                rules, self.user_id, f"\u2705 {interaction.user.mention} accepted the rules. This ticket is now open."))
+                rules, self.user_id, f"\u2705 {interaction.user.mention} accepted the rules. This ticket is now open.", self.slot))
             staff = guild.get_role(cfg.get("staff_role") or 0)
             await channel.send(
                 st(f"Rules accepted. The ticket is open and unlocked" + (f", {staff.mention} will help you soon." if staff else ".")),
                 allowed_mentions=discord.AllowedMentions(roles=[staff] if staff else False))
         else:
             await interaction.response.edit_message(view=tos_layout(
-                rules, self.user_id, f"\u274C {interaction.user.mention} rejected the rules. Closing this ticket..."))
+                rules, self.user_id, f"\u274C {interaction.user.mention} rejected the rules. Closing this ticket...", self.slot))
             await finish_ticket(guild, channel, interaction.user, row[0], cfg, note=" (rejected the TOS)")
 
 
@@ -1585,7 +1585,7 @@ class CloseTicketView(IconView):
 
 
 # ---------------- Bot ----------------
-NOPREFIX_NEVER = {"emojiclean", "dmallwhitelist", "antinuke", "noprefix", "noprefixbanned", "banwhitelist", "tos", "tosset", "ratingset", "ratinget"}  # these always need the prefix
+NOPREFIX_NEVER = {"emojiclean", "dmallwhitelist", "antinuke", "noprefix", "noprefixbanned", "banwhitelist", "tos", "tosset", "ratingset", "ratinget", "tos-panel", "tospanel"}  # these always need the prefix
 # words like "play" or "stop" are common in chat, so without a prefix they need the author to be in voice
 NOPREFIX_VOICE = {"play", "skip", "pause", "resume", "stop", "leave", "volume", "queue", "nowplaying", "np",
                   "panel", "music-panel"}
@@ -5508,16 +5508,99 @@ async def tosset(ctx: commands.Context, *, rules: Optional[str] = None):
     view.message = await ctx.send(embed=simple_card("TOS Setup", shown, "security"), view=view, allowed_mentions=NO_PINGS)
 
 
-@bot.hybrid_command(name="tos", description="Send the rules with Accept and Reject buttons in this ticket")
+TOS_SLOTS = 10
+
+
+def tos_text(guild_id: int, slot: int) -> str:
+    """Text of ToS 1 to 10. Slot 0 is the default one set with tosset."""
+    if slot:
+        return (get_setting(guild_id, "tos_list") or {}).get(str(slot), "")
+    return (get_setting(guild_id, "tos") or {}).get("text", "")
+
+
+class TosPanelView(OwnerView):
+    """Pick a ticket category, then the ToS it uses."""
+
+    def __init__(self, owner_id: int, guild_id: int, chosen: Optional[str] = None):
+        super().__init__(owner_id, "manage_guild")
+        self.guild_id, self.chosen = guild_id, chosen
+        types = (get_setting(guild_id, "ticket") or {}).get("types") or ["Support"]
+        self.names = list(dict.fromkeys(split_type(t)[1][:100] for t in types))[:25]
+        category = discord.ui.Select(placeholder=(chosen or "1. Choose a ticket category")[:150], row=0,
+                                     options=[discord.SelectOption(label=n, value=n) for n in self.names])
+        category.callback = self.pick_category
+        self.add_item(category)
+        options = [discord.SelectOption(label="Default", value="0", description="The rules set with tosset")]
+        for n in range(1, TOS_SLOTS + 1):
+            text = tos_text(guild_id, n)
+            options.append(discord.SelectOption(label=f"TOS {n}", value=str(n),
+                                                description=(" ".join(text.split()) or "Not written yet")[:100]))
+        number = discord.ui.Select(placeholder="2. Choose the TOS for it", row=1, options=options, disabled=not chosen)
+        number.callback = self.pick_number
+        self.add_item(number)
+
+    def summary(self) -> discord.Embed:
+        used = get_setting(self.guild_id, "tos_cats") or {}
+        lines = [f"**{n}:** " + (f"TOS {used[n.lower()]}" if used.get(n.lower()) else "Default") for n in self.names]
+        lines.append("\nWrite a TOS with `tos 1 your rules` (1 to 10).")
+        return simple_card("TOS Panel", fit("\n".join(lines), 3900), "security")
+
+    async def redraw(self, interaction: discord.Interaction, chosen: Optional[str]):
+        view = TosPanelView(self.owner_id, self.guild_id, chosen)
+        view.message = interaction.message
+        self.stop()
+        await interaction.response.edit_message(embed=view.summary(), view=view)
+
+    async def pick_category(self, interaction: discord.Interaction):
+        await self.redraw(interaction, interaction.data["values"][0])
+
+    async def pick_number(self, interaction: discord.Interaction):
+        slot = int(interaction.data["values"][0])
+        if slot and not tos_text(self.guild_id, slot):
+            return await say(interaction, f"TOS {slot} is empty. Write it first with tos {slot} your rules")
+        used = dict(get_setting(self.guild_id, "tos_cats") or {})
+        used[self.chosen.lower()] = slot
+        set_setting(self.guild_id, "tos_cats", used)
+        await self.redraw(interaction, None)
+
+
+@bot.command(name="tos-panel", aliases=["tospanel"])
+@commands.guild_only()
+@commands.has_guild_permissions(manage_guild=True)
+async def tos_panel(ctx: commands.Context):
+    view = TosPanelView(ctx.author.id, ctx.guild.id)
+    view.message = await ctx.send(embed=view.summary(), view=view, allowed_mentions=NO_PINGS)
+
+
+@bot.hybrid_command(name="tos", description="Send the ticket rules, or write TOS 1 to 10")
 @commands.guild_only()
 @app_commands.guild_only()
-async def tos(ctx: commands.Context):
+@app_commands.describe(number="TOS number 1 to 10", rules="New text for that TOS (Manage Server)")
+async def tos(ctx: commands.Context, number: Optional[int] = None, *, rules: Optional[str] = None):
+    if number is not None and not 1 <= number <= TOS_SLOTS:
+        return await ctx.send(st(f"Choose a TOS number from 1 to {TOS_SLOTS}."), ephemeral=True)
+    if rules:
+        if number is None:
+            return await ctx.send(st("Put a number first, like: tos 1 your rules"), ephemeral=True)
+        if not ctx.author.guild_permissions.manage_guild:
+            return await ctx.send(st("You need the Manage Server permission to write a TOS."), ephemeral=True)
+        text = use_server_emojis(rules.replace("\\n", "\n").strip(), ctx.guild)
+        if not 1 <= len(text) <= TOS_MAX:
+            return await ctx.send(st(f"Enter rules of 1 to {TOS_MAX} characters."), ephemeral=True)
+        saved = dict(get_setting(ctx.guild.id, "tos_list") or {})
+        saved[str(number)] = text
+        set_setting(ctx.guild.id, "tos_list", saved)
+        return await ctx.send(embed=simple_card(f"TOS {number} Saved", text, "security"), ephemeral=True, allowed_mentions=NO_PINGS)
     opener = await ticket_staff_check(ctx)
     if opener is None:
         return
-    rules = (get_setting(ctx.guild.id, "tos") or {}).get("text")
+    slot = number
+    if slot is None:  # use the one chosen for this ticket's category
+        row = db.execute("SELECT type_name FROM ticket_cards WHERE channel_id=?", (ctx.channel.id,)).fetchone()
+        slot = (get_setting(ctx.guild.id, "tos_cats") or {}).get(row[0].lower(), 0) if row else 0
+    rules = tos_text(ctx.guild.id, slot)
     if not rules:
-        return await ctx.send(st("No rules are set yet. An admin can run tosset first."), ephemeral=True)
+        return await ctx.send(st(f"TOS {slot} is not written yet." if slot else "No rules are set yet. Use tos-panel or tosset."), ephemeral=True)
     member = ctx.guild.get_member(opener)
     if member is None:
         return await ctx.send(st("The person who opened this ticket is not in the server anymore."), ephemeral=True)
@@ -5528,7 +5611,7 @@ async def tos(ctx: commands.Context):
                                           read_message_history=True, attach_files=False)
     except discord.HTTPException:
         return await ctx.send(st("I need the Manage Channels permission here to lock the ticket."), ephemeral=True)
-    await ctx.channel.send(view=tos_layout(rules, opener),
+    await ctx.channel.send(view=tos_layout(rules, opener, slot=slot),
                            allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=opener)]))
     if ctx.interaction:
         await ctx.send(st("Rules sent. The ticket stays locked until the opener chooses."), ephemeral=True)
@@ -11443,7 +11526,8 @@ HELP_PAGES = {
         ("ticketremove", "<@user>", "Remove from ticket"), ("ticketblacklist", "<@user>", "Block user"),
         ("ticketunblacklist", "<@user>", "Unblock user"), ("ticketblacklisted", "", "Show blocked users"),
         ("ticketclaim", "", "Claim this ticket"), ("ticketunclaim", "", "Release this ticket"),
-        ("tosset", "[rules]", "Set the TOS rules shown in tickets"), ("tos", "", "Send the TOS with Accept / Reject"),
+        ("tosset", "[rules]", "Set the TOS rules shown in tickets"), ("tos", "[1-10]", "Send the TOS with Accept / Reject"), ("tos 1", "<rules>", "Write TOS 1, same way up to TOS 10 (admin)"),
+        ("tos-panel", "", "Choose the TOS for each ticket category (admin)"),
         ("ratingset", "<#channel>", "Set the channel for ticket reviews")]),
     "Fun": ("\U0001F389", [
         ("8ball", "<question>", "Magic 8-ball"), ("coinflip", "", "Flip a coin"), ("roll", "[sides]", "Roll a die"),
@@ -13273,6 +13357,12 @@ async def sk_command(ctx: commands.Context, *, rest: str = ""):
 async def refresh_status(guild: discord.Guild):
     await bot.change_presence(status=discord.Status.online, activity=status_activity(bot))
 
+
+# ---------------- Economy commands are turned off ----------------
+for _name in ("eco", "daily", "balance", "leaderboard", "shop", "inventory", "profile"):
+    bot.remove_command(_name)
+    bot.tree.remove_command(_name)
+HELP_PAGES.pop("Economy", None)
 
 watch_hot_tables()  # after every table has been created
 
