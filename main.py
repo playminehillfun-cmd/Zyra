@@ -6,6 +6,7 @@ import contextvars
 import copy
 import inspect
 import io
+from html import escape as html_escape
 import json
 import math
 import operator
@@ -1343,6 +1344,51 @@ class TicketMemberView(discord.ui.View):
 STAR_FULL, STAR_EMPTY = "\u2605", "\u2606"
 
 
+def build_html_transcript(channel_name: str, guild_name: str, closer: str, opener: str, claimer: str, msgs: list) -> str:
+    """Builds a self-contained dark themed HTML transcript. msgs is a list of dicts."""
+    e = html_escape
+    rows = []
+    for m in msgs:
+        body = e(m["content"]).replace("\n", "<br>") if m["content"] else ""
+        extra = []
+        for emb in m["embeds"]:
+            parts = []
+            if emb[0]:
+                parts.append(f"<b>{e(emb[0])}</b>")
+            if emb[1]:
+                parts.append(e(emb[1]).replace("\n", "<br>"))
+            if parts:
+                extra.append(f'<div class="embed">{"<br>".join(parts)}</div>')
+        for name, url, is_img in m["attachments"]:
+            link = f'<a href="{e(url, quote=True)}" target="_blank">{e(name)}</a>'
+            if is_img:
+                link += f'<br><img src="{e(url, quote=True)}" alt="{e(name)}">'
+            extra.append(f'<div class="att">{link}</div>')
+        rows.append(
+            f'<div class="msg"><img class="av" src="{e(m["avatar"], quote=True)}" alt="">'
+            f'<div><span class="name">{e(m["author"])}</span>{"<span class=bot>BOT</span>" if m["bot"] else ""}'
+            f'<span class="time">{e(m["time"])}</span><div class="body">{body}</div>{"".join(extra)}</div></div>')
+    return (
+        '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f'<title>Transcript - {e(channel_name)}</title><style>'
+        'body{margin:0;background:#313338;color:#dbdee1;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:15px}'
+        '.head{background:#2b2d31;padding:20px 28px;border-bottom:1px solid #1e1f22}'
+        '.head h1{margin:0 0 6px;font-size:20px;color:#fff}.head div{color:#949ba4;font-size:13px;margin-top:2px}'
+        '.wrap{padding:14px 28px;max-width:1000px}'
+        '.msg{display:flex;gap:14px;padding:8px 0}.av{width:40px;height:40px;border-radius:50%;flex:none}'
+        '.name{font-weight:600;color:#fff}.time{color:#949ba4;font-size:12px;margin-left:8px}'
+        '.bot{background:#5865f2;color:#fff;font-size:10px;border-radius:3px;padding:1px 4px;margin-left:6px}'
+        '.body{margin-top:2px;line-height:1.4;word-break:break-word}'
+        '.embed{border-left:4px solid #5865f2;background:#2b2d31;padding:8px 12px;margin-top:6px;border-radius:4px}'
+        '.att{margin-top:6px}.att img{max-width:400px;max-height:300px;border-radius:6px;margin-top:4px}'
+        'a{color:#00a8fc}</style></head><body>'
+        f'<div class="head"><h1>#{e(channel_name)}</h1><div>Server: {e(guild_name)}</div>'
+        f'<div>Closed by: {e(closer)}</div><div>Opened by: {e(opener)}</div>'
+        f'{"<div>Claimed by: " + e(claimer) + "</div>" if claimer else ""}'
+        f'<div>Messages: {len(msgs)}</div></div><div class="wrap">{"".join(rows)}</div></body></html>')
+
+
 async def finish_ticket(guild: discord.Guild, channel: discord.TextChannel, closer, opener_id: int,
                         cfg: dict, note: str = "") -> bool:
     """Saves the transcript, writes the log, asks the opener for a rating by DM and deletes the channel."""
@@ -1350,14 +1396,30 @@ async def finish_ticket(guild: discord.Guild, channel: discord.TextChannel, clos
     log_channel = guild.get_channel(cfg.get("log_channel") or 0)
     if log_channel:
         try:
-            lines = []
+            lines, msgs = [], []
             async for m in channel.history(limit=None, oldest_first=True):
                 files = " ".join(a.url for a in m.attachments)
                 lines.append(f"[{m.created_at:%Y-%m-%d %H:%M} UTC] {m.author}: {m.clean_content} {files}")
+                msgs.append({
+                    "author": str(m.author), "bot": m.author.bot,
+                    "avatar": m.author.display_avatar.url,
+                    "time": f"{m.created_at:%Y-%m-%d %H:%M} UTC",
+                    "content": m.clean_content,
+                    "embeds": [(emb.title or "", emb.description or "") for emb in m.embeds],
+                    "attachments": [(a.filename, a.url, bool(a.content_type and a.content_type.startswith("image/")))
+                                    for a in m.attachments],
+                })
+
+            def resolve(uid):
+                u = guild.get_member(uid)
+                return str(u) if u else str(uid)
+            page = build_html_transcript(channel.name, guild.name, str(closer), resolve(opener_id),
+                                         resolve(claimed_by) if claimed_by else "", msgs)
             transcript = discord.File(io.BytesIO("\n".join(lines).encode()), filename=f"{channel.name}.txt")
+            transcript_html = discord.File(io.BytesIO(page.encode()), filename=f"{channel.name}.html")
             claim_note = f", claimed by <@{claimed_by}>" if claimed_by else ""
             await log_channel.send(st(f"{channel.name} closed by {closer} (opened by <@{opener_id}>{claim_note}){note}"),
-                                   file=transcript, allowed_mentions=discord.AllowedMentions.none())
+                                   files=[transcript, transcript_html], allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             await channel.send(st("Could not save the transcript, so the ticket was kept. Check my log channel permissions."))
             return False
