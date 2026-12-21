@@ -1079,6 +1079,27 @@ class TicketPanelView(IconView):
         await start_ticket(interaction, value, reset_dropdown=True)  # old panels with a dropdown
 
 
+async def ticket_type_category(guild: discord.Guild, type_name: str, staff: discord.Role,
+                               base: discord.CategoryChannel) -> discord.CategoryChannel:
+    """The channel category of one ticket category. Made when missing; the setup category is the fallback."""
+    saved = dict(get_setting(guild.id, "ticket_type_categories") or {})
+    key = type_name.lower()
+    found = guild.get_channel(saved.get(key) or 0)
+    if found:
+        return found
+    hidden = {guild.default_role: discord.PermissionOverwrite(view_channel=False),
+              staff: discord.PermissionOverwrite(view_channel=True),
+              guild.me: discord.PermissionOverwrite(view_channel=True, manage_channels=True)}
+    try:
+        made = await guild.create_category(f"{type_name} Tickets"[:100], overwrites=hidden, reason="Ticket category")
+    except discord.HTTPException as error:
+        print(f"Ticket category not created: {error!r}")
+        return base
+    saved[key] = made.id
+    set_setting(guild.id, "ticket_type_categories", saved)
+    return made
+
+
 async def open_ticket(interaction: discord.Interaction, ticket_type: str, reset_dropdown: bool = False, reset_menu: bool = False,
                       answers: Optional[list] = None):
     await interaction.response.defer(ephemeral=True)
@@ -1128,6 +1149,7 @@ async def open_ticket(interaction: discord.Interaction, ticket_type: str, reset_
             guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True, attach_files=True, embed_links=True, manage_channels=True),
         }
         try:
+            category = await ticket_type_category(guild, type_name, staff, category)
             channel = await guild.create_text_channel(f"{type_name}-{user.name}"[:100], category=category, overwrites=overwrites)
         except discord.HTTPException as e:
             return await interaction.followup.send(st(f"Could not create the ticket. Check my permissions. ({e})"), ephemeral=True)
@@ -2721,6 +2743,10 @@ class TicketSetupView(SetupView):
             "type_msgs": {n: m for n, m in self.type_msgs.items() if n in {split_type(t)[1].lower() for t in self.types}},
             "type_questions": {n: q for n, q in self.type_questions.items() if q and n in {split_type(t)[1].lower() for t in self.types}},
             "panel_style": self.panel_style, **self.look})
+        async with ticket_lock:  # make the channel categories now, so they can be seen and moved
+            for ticket_type in self.types:
+                await ticket_type_category(guild, split_type(ticket_type)[1], guild.get_role(self.staff_id),
+                                           guild.get_channel(self.category_id))
         self.stop()
         await interaction.edit_original_response(content=st(ic(f"✅ Saved. Ticket panel posted in {panel.mention}.")), embed=None, view=None)
 
@@ -3888,12 +3914,12 @@ class AntinukePanel(IconView):
     def build(self):
         self.clear_items()
         protections = discord.ui.Select(
-            placeholder="1. Choose the protections that are on", row=0, min_values=1, max_values=len(ANTINUKE_PROTECTIONS),
-            options=[discord.SelectOption(label=label, value=key, description=desc[:100], default=key in self.selected)
+            placeholder="1. Turn protections on or off", row=0, min_values=1, max_values=len(ANTINUKE_PROTECTIONS),
+            options=[discord.SelectOption(label=label, value=key, description=desc[:100])
                      for key, (label, desc, _) in ANTINUKE_PROTECTIONS.items()])
 
         async def pick_protections(interaction: discord.Interaction):
-            self.selected = set(protections.values)
+            self.selected = set(self.selected) ^ set(protections.values)  # picked ones are switched
             self.build()
             await interaction.response.edit_message(embed=self.embed(), view=self)
         protections.callback = pick_protections
@@ -3927,7 +3953,7 @@ class AntinukePanel(IconView):
                 f"**Punishment:** {ANTINUKE_PUNISHMENTS[self.mode][0]}\n"
                 "**Bots:** a bot that is added is banned together with the person who added it.\n"
                 "**Never punished:** the main owner and bot owners.\n\n" + "\n".join(lines)
-                + "\n\nPick protections and a punishment, then press **Save**."
+                + "\n\nPick a protection to turn it on or off, choose a punishment, then press **Save**."
                 + (f"\n\n**I am missing:** {', '.join(missing)}" if missing else ""))
         return simple_card("Antinuke Panel", text, "security")
 
@@ -5401,6 +5427,8 @@ class OwnerView(IconView):
                      for l, v, icon in choices])
 
         async def chosen(interaction):
+            for option in select.options:  # keep the picked options ticked when the menu is opened again
+                option.default = option.value in select.values
             await callback(interaction, select.values)
         select.callback = chosen
         self.add_item(select)
@@ -6814,7 +6842,7 @@ def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str],
         voice.play(discord.PCMVolumeTransformer(source, volume=volume), after=finished)
     except discord.opus.OpusNotLoaded:  # host without the Opus library: let FFmpeg encode instead
         source.cleanup()
-        voice.play(discord.FFmpegOpusAudio(address, executable=program, before_options=before, bitrate=128, codec="libopus",
+        voice.play(discord.FFmpegOpusAudio(address, executable=program, before_options=before, bitrate=128,
                                            options=f"-vn -filter:a volume={volume}"), after=finished)
     except discord.ClientException:
         source.cleanup()
@@ -7213,12 +7241,12 @@ class ChannelConfigView(OwnerView):
                            "Pick items in step 1, then a channel in step 2. Changes save immediately. "
                            "Press Send Test to check that I can post there."
                            + (f"\n\n**Auto-create:** one private channel per log (only the selected ones, or all if none are selected).\n"
-                              f"**Style:** `{log_style(self.guild_id)[0].replace('{emoji}', '🗑️').replace('{name}', 'deleted-messages')}`"
+                              f"**Style:** {log_style(self.guild_id)[0].replace('{emoji}', '🗑️').replace('{name}', 'deleted-messages')}"
                               if self.key == "server_logs" else ""), "gears")
 
     async def pick_style(self, interaction, values):
         set_setting(self.guild_id, "log_style", {**(get_setting(self.guild_id, "log_style") or {}), "preset": values[0], "channel": None, "category": None})
-        await interaction.response.edit_message(embed=self.embed())
+        await interaction.response.edit_message(embed=self.embed(), view=self)
 
     async def custom_style(self, interaction):
         channel_tpl, category = log_style(self.guild_id)
@@ -7279,7 +7307,7 @@ class ChannelConfigView(OwnerView):
 
     async def pick_items(self, interaction, values):
         self.selected = list(values)
-        await interaction.response.edit_message(embed=self.embed())
+        await interaction.response.edit_message(embed=self.embed(), view=self)
 
     async def set_value(self, interaction, channel_id):
         if not self.selected:
@@ -7288,7 +7316,7 @@ class ChannelConfigView(OwnerView):
         for value in self.selected:
             cfg[value] = channel_id
         set_setting(self.guild_id, self.key, cfg)
-        await interaction.response.edit_message(embed=self.embed())
+        await interaction.response.edit_message(embed=self.embed(), view=self)
 
     async def pick_channel(self, interaction, channel_id):
         channel = interaction.guild.get_channel(channel_id)
@@ -10441,8 +10469,10 @@ async def soundtest(ctx: commands.Context):
     errors, source = [], None
     started = time.monotonic()
     try:
-        source = discord.FFmpegPCMAudio("sine=frequency=440:duration=5", executable=ffmpeg_path(),
-                                        before_options="-f lavfi", options="-vn", stderr=log)
+        # without the Opus library FFmpeg does the encoding, the same as for songs
+        kind = discord.FFmpegPCMAudio if ensure_opus() else discord.FFmpegOpusAudio
+        source = kind("sine=frequency=440:duration=5", executable=ffmpeg_path(),
+                      before_options="-f lavfi", options="-vn", stderr=log)
 
         def after(error):
             if error:
@@ -10450,7 +10480,7 @@ async def soundtest(ctx: commands.Context):
             loop.call_soon_threadsafe(done.set)
 
         voice.play(source, after=after)
-        report.append(f"Opus library: {'OK' if discord.opus.is_loaded() else 'not loaded'}")
+        report.append(f"Opus library: {'OK' if discord.opus.is_loaded() else 'not loaded (FFmpeg encodes instead)'}")
         await ctx.send("Playing a 5 second beep now. Listen in the voice channel.")
         await asyncio.wait_for(done.wait(), 20)
     except Exception as error:
