@@ -1212,14 +1212,27 @@ class TicketQuestionsModal(discord.ui.Modal):
         await open_ticket(interaction, self.ticket_type, answers=answers)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
-        print(f"Ticket form error: {error!r}")
-        try:
-            await say(interaction, "Something went wrong. Check my permissions and the console.")
-        except discord.HTTPException:
-            pass
+        await report_ticket_error(interaction, error)
+
+
+async def report_ticket_error(interaction: discord.Interaction, error: Exception):
+    """Shows why a ticket failed, to the person who clicked and in the console."""
+    traceback.print_exception(type(error), error, error.__traceback__)
+    try:
+        await say(interaction, f"Ticket failed: `{type(error).__name__}: {str(error)[:300]}`")
+    except discord.HTTPException as send_error:
+        print(f"Could not report the ticket error: {send_error!r}")
 
 
 async def start_ticket(interaction: discord.Interaction, ticket_type: str, reset_dropdown: bool = False, reset_menu: bool = False):
+    print(f"Ticket click by {interaction.user.id}: {ticket_type}")
+    try:
+        await _start_ticket(interaction, ticket_type, reset_dropdown, reset_menu)
+    except Exception as error:
+        await report_ticket_error(interaction, error)
+
+
+async def _start_ticket(interaction: discord.Interaction, ticket_type: str, reset_dropdown: bool = False, reset_menu: bool = False):
     """Opens the ticket, or first asks the questions of its category in a pop-up form."""
     guild, user = interaction.guild, interaction.user
     cfg = get_setting(guild.id, "ticket") or {}
