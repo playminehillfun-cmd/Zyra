@@ -1731,9 +1731,6 @@ def noprefix_allowed(message: discord.Message) -> bool:
     if not cfg.get("on"):
         return False
     blocked = set(cfg.get("banned", []))
-    ai = get_setting(message.guild.id, "ai") or {}
-    if ai.get("enabled"):
-        blocked.add(ai.get("channel"))  # normal talk there goes to the AI
     return message.channel.id not in blocked and getattr(message.channel, "parent_id", None) not in blocked
 
 
@@ -5128,243 +5125,10 @@ async def dmall(ctx: commands.Context, *, msg: str):
 
 
 
-# ---------------- AI chat ----------------
-# Uses the Groq API. Put the key in your host's settings or .env, never in this file.
-AI_API_KEY = os.getenv("GROQ_API_KEY", "").strip()
-AI_BASE_URL = "https://api.groq.com/openai/v1"
-AI_MODEL = os.getenv("GROQ_MODEL", "openai/gpt-oss-120b").strip()  # chat
-AI_VISION_MODEL = os.getenv("GROQ_VISION_MODEL", "qwen/qwen3.8-27b").strip()  # reads images
-AI_MAX_HISTORY_CHARS = 9000  # keeps requests inside Groq's tokens-per-minute limit
-AI_IMAGE_TYPES = ("image/png", "image/jpeg", "image/gif", "image/webp")
-AI_MAX_IMAGE_BYTES = 8 * 1024 * 1024
-AI_IMAGE_COOLDOWN = 20  # seconds per user
-ai_image_last = {}
-AI_MAX_WAITING = 20  # per channel, protects your API credits during spam
-AI_SYSTEM_PROMPT = ("You are a friendly assistant in a Discord server. Keep answers clear and short. "
-                    "People of different ages may read them, so keep everything appropriate. "
-                    "Say so when you are not sure. Do not use tables.")
-ai_history = {}   # channel_id -> recent messages (memory only, cleared on restart)
-ai_locks = {}     # channel_id -> lock, so messages are answered one by one in order
-ai_waiting = {}   # channel_id -> number of messages queued or being answered
-
-
-def ai_error_text(status: int) -> str:
-    """A clear reason for a failed Groq request."""
-    if status == 401:
-        return "Groq rejected the API key. Check GROQ_API_KEY."
-    if status == 403:
-        return "Groq blocked the request. Check your key's permissions and model access."
-    if status == 413:
-        return "That request is too large for Groq. Try a shorter message or a smaller image."
-    if status == 429:
-        return "Groq rate limit reached. Wait a little and try again."
-    if status in (400, 404, 422):
-        return f"Groq rejected the request (error {status}). Check the model name and the console."
-    if status >= 500:
-        return "Groq is busy or having a problem. Try again later."
-    return f"Groq rejected the request (error {status}). Check the console."
-
-
-def trim_history(messages: list) -> list:
-    """Drops the oldest messages when the conversation gets long. The newest always stays."""
-    kept, total = [], 0
-    for message in reversed(messages):
-        total += len(str(message["content"]))
-        if kept and total > AI_MAX_HISTORY_CHARS:
-            break
-        kept.append(message)
-    return kept[::-1]
-
-
-def ai_payload(messages: list) -> dict:
-    has_image = any(isinstance(m["content"], list) for m in messages)
-    model = AI_VISION_MODEL if has_image else AI_MODEL
-    payload = {
-        "model": model,
-        "messages": [{"role": "system", "content": AI_SYSTEM_PROMPT}] + trim_history(messages),
-        "max_completion_tokens": 1500,
-    }
-    if model.startswith("openai/gpt-oss"):  # short thinking, and only the answer is returned
-        payload.update(reasoning_effort="low", include_reasoning=False)
-    elif model.startswith("qwen/"):
-        payload["reasoning_effort"] = "none"
-    return payload
-
-
-async def ask_ai(messages: list) -> str:
-    headers = {"Authorization": f"Bearer {AI_API_KEY}"}
-    timeout = aiohttp.ClientTimeout(total=90)
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(AI_BASE_URL + "/chat/completions", json=ai_payload(messages), headers=headers) as response:
-            if response.status != 200:
-                body = await response.text()
-                print(f"AI error {response.status}: {body[:800]}")
-                raise RuntimeError(ai_error_text(response.status))
-            data = await response.json()
-    answer = data["choices"][0]["message"].get("content")
-    answer = re.sub(r"<think>.*?</think>", "", answer or "", flags=re.S).strip()
-    if not answer:
-        raise RuntimeError("The AI gave no answer. Try a shorter question.")
-    return answer
-
-
-async def answer_message(message: discord.Message):
-    channel_id = message.channel.id
-    try:
-        history = ai_history.get(channel_id, [])
-        question = {"role": "user", "content": f"{message.author.display_name}: {message.clean_content[:3000]}"}
-        async with message.channel.typing():
-            answer = await ask_ai(history + [question])
-        ai_history[channel_id] = (history + [question, {"role": "assistant", "content": answer[:3000]}])[-10:]
-        answer = answer[:5700]
-        for start in range(0, len(answer), 1900):
-            chunk = answer[start:start + 1900]
-            if start == 0:
-                # still sends the answer if the question was deleted meanwhile
-                await message.channel.send(chunk, reference=message.to_reference(fail_if_not_exists=False),
-                                           allowed_mentions=NO_PINGS, mention_author=False)
-            else:
-                await message.channel.send(chunk, allowed_mentions=NO_PINGS)
-    except RuntimeError as error:
-        await message.channel.send(st(f"Could not answer. {error}"), allowed_mentions=NO_PINGS)
-    except (aiohttp.ClientError, asyncio.TimeoutError, KeyError, IndexError, ValueError) as error:
-        print(f"AI request failed: {error!r}")
-        await message.channel.send(st("Could not reach Groq. Check your host's connection and try again."))
-
-
-@bot.listen("on_message")
-async def ai_chat_listener(message: discord.Message):
-    if message.author.bot or not message.guild or not message.content:
-        return
-    cfg = get_setting(message.guild.id, "ai") or {}
-    if not cfg.get("enabled") or cfg.get("channel") != message.channel.id:
-        return
-    prefix_cfg = get_setting(message.guild.id, "prefix")
-    if message.content.startswith(prefix_cfg["value"] if prefix_cfg else "!"):
-        return  # that is a command
-    if (await bot.get_context(message)).valid:
-        return  # a command used by mentioning the bot
-
-    if automod_check(message):
-        return
-
-    channel_id = message.channel.id
-    if ai_waiting.get(channel_id, 0) >= AI_MAX_WAITING:
-        try:
-            await message.add_reaction(e("Loading", "\u23F3"))  # queue is full, send it again later
-        except discord.HTTPException:
-            pass
-        return
-
-    ai_waiting[channel_id] = ai_waiting.get(channel_id, 0) + 1
-    try:
-        async with ai_locks.setdefault(channel_id, asyncio.Lock()):
-            current = get_setting(message.guild.id, "ai") or {}
-            if current.get("enabled") and current.get("channel") == channel_id:
-                await answer_message(message)
-    except discord.HTTPException as error:
-        print(f"AI reply failed: {error}")
-    finally:
-        ai_waiting[channel_id] -= 1
-
-
 def ai_admin(func):
-    """Manage Server check for each ai subcommand (slash and prefix)."""
+    """Manage Server check for a command (slash and prefix)."""
     func = commands.has_guild_permissions(manage_guild=True)(func)
     return commands.guild_only()(func)
-
-
-@bot.hybrid_group(name="ai", fallback="status", description="AI chat and image tools", invoke_without_command=True)
-@app_commands.guild_only()
-@ai_admin
-async def ai_group(ctx: commands.Context):
-    cfg = get_setting(ctx.guild.id, "ai") or {}
-    channel = f"<#{cfg['channel']}>" if cfg.get("channel") else "Not selected"
-    state = "On" if cfg.get("enabled") else "Off"
-    await ctx.send(st(f"AI chat: **{state}** | Channel: {channel} | API key: {'set' if AI_API_KEY else 'missing'}"),
-                   ephemeral=True)
-
-
-@ai_group.command(name="chat", description="Choose the AI chat channel")
-@ai_admin
-async def ai_set_channel(ctx: commands.Context, channel: discord.TextChannel):
-    perms = channel.permissions_for(ctx.guild.me)
-    if not (perms.view_channel and perms.send_messages and perms.read_message_history):
-        return await ctx.send(st("I need View Channel, Send Messages and Read Message History there."), ephemeral=True)
-    cfg = get_setting(ctx.guild.id, "ai") or {"enabled": False}
-    cfg["channel"] = channel.id
-    set_setting(ctx.guild.id, "ai", cfg)
-    note = "" if cfg["enabled"] else " Use `ai true` to turn it on."
-    await ctx.send(st(f"AI chat channel set to {channel.mention}.{note}"), ephemeral=True)
-
-
-def image_request(url: str, question: str) -> list:
-    return [{"role": "user", "content": [
-        {"type": "text", "text": question},
-        {"type": "image_url", "image_url": {"url": url}}]}]
-
-
-@ai_group.command(name="image", description="Let the AI describe an image")
-@commands.guild_only()
-@app_commands.describe(image="The image to read", describe="What to describe or ask about it (optional)")
-async def ai_image(ctx: commands.Context, image: discord.Attachment, *, describe: str = "Describe this image."):
-    cfg = get_setting(ctx.guild.id, "ai") or {}
-    if not cfg.get("enabled") or cfg.get("channel") != ctx.channel.id:
-        where = f" Use it in <#{cfg['channel']}>." if cfg.get("enabled") and cfg.get("channel") else " An admin must turn AI on."
-        return await ctx.send(st("You cannot use AI here." + where), ephemeral=True)
-    if not AI_API_KEY:
-        return await ctx.send(st("The GROQ_API_KEY is missing. Tell an admin."), ephemeral=True)
-    content_type = (image.content_type or "").split(";")[0].lower()
-    if content_type not in AI_IMAGE_TYPES or image.size > AI_MAX_IMAGE_BYTES:
-        return await ctx.send(st("Attach a PNG, JPG, GIF or WebP image up to 8 MB."), ephemeral=True)
-    wait = AI_IMAGE_COOLDOWN - (time.monotonic() - ai_image_last.get(ctx.author.id, -AI_IMAGE_COOLDOWN))
-    if wait > 0:
-        return await ctx.send(st(f"Please wait {int(wait) + 1} seconds."), ephemeral=True)
-    ai_image_last[ctx.author.id] = time.monotonic()
-
-    question = describe.strip()
-    if question.lower().startswith("describe:"):  # prefix users may type the option name
-        question = question[9:].strip()
-    question = question[:1500] or "Describe this image."
-    await ctx.defer()
-    try:
-        answer = await ask_ai(image_request(image.url, question))
-    except RuntimeError as error:
-        return await ctx.send(st(f"Could not read the image. {error}"), allowed_mentions=NO_PINGS)
-    except (aiohttp.ClientError, asyncio.TimeoutError, discord.HTTPException, KeyError, IndexError, ValueError) as error:
-        print(f"AI image failed: {error!r}")
-        return await ctx.send(st("Could not read the image. Try again later."))
-    embed = card(title="AI Image Description", icon="automod", description=answer[:3900], color=EMBED_COLOR)
-    embed.set_thumbnail(url=image.url)
-    await ctx.send(embed=embed, allowed_mentions=NO_PINGS)
-
-
-async def set_ai_enabled(ctx: commands.Context, enabled: bool):
-    cfg = get_setting(ctx.guild.id, "ai") or {}
-    if enabled and not ctx.guild.get_channel(cfg.get("channel") or 0):
-        return await ctx.send(st("Choose a channel first with `ai chat`."), ephemeral=True)
-    if enabled and not AI_API_KEY:
-        return await ctx.send(st("The GROQ_API_KEY is missing. Add it and restart the bot."), ephemeral=True)
-    cfg["enabled"] = enabled
-    set_setting(ctx.guild.id, "ai", cfg)
-    if not enabled:
-        ai_history.pop(cfg.get("channel"), None)
-    if enabled:
-        await ctx.send(st(f"AI chat is on in <#{cfg['channel']}>. Messages there are sent to an AI service."))
-    else:
-        await ctx.send(st("AI chat is off."))
-
-
-@ai_group.command(name="true", description="Turn AI chat on")
-@ai_admin
-async def ai_true(ctx: commands.Context):
-    await set_ai_enabled(ctx, True)
-
-
-@ai_group.command(name="false", description="Turn AI chat off")
-@ai_admin
-async def ai_false(ctx: commands.Context):
-    await set_ai_enabled(ctx, False)
 
 
 # ============================================================
@@ -6848,7 +6612,9 @@ async def stream_link(song: dict) -> tuple:
         info = matches[0]
         address = info["url"]
         song.update(make_song(info))
-    return address, (info.get("http_headers") or {}).get("User-Agent")
+    sent = info.get("http_headers") or {}
+    song["headers"] = {k: v for k, v in sent.items() if k.lower() in ("referer", "origin", "cookie", "authorization")}
+    return address, sent.get("User-Agent")
 
 
 def song_length(seconds) -> str:
@@ -6888,13 +6654,38 @@ async def music_tell(data: dict, **message):
             pass
 
 
-def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str], volume: float):
+def ensure_opus() -> bool:
+    """Makes sure the Opus library is loaded. Without it the song 'plays' but nobody hears anything."""
+    if discord.opus.is_loaded():
+        return True
+    import ctypes.util
+    names = [ctypes.util.find_library("opus"), "libopus.so.0", "libopus.so", "libopus-0.x64.dll", "libopus-0.dll",
+             "libopus.0.dylib", "/usr/lib/x86_64-linux-gnu/libopus.so.0", "/usr/lib/aarch64-linux-gnu/libopus.so.0",
+             "/usr/lib/libopus.so.0", "/usr/local/lib/libopus.so", "/opt/homebrew/lib/libopus.dylib"]
+    for name in names:
+        if not name:
+            continue
+        try:
+            discord.opus.load_opus(name)
+            if discord.opus.is_loaded():
+                print(f"Opus loaded from {name}")
+                return True
+        except Exception:
+            continue
+    print("Opus library not found: FFmpeg will encode the sound instead.")
+    return False
+
+
+def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str], volume: float, headers: Optional[dict] = None):
     program = ffmpeg_path()
     if not program:
         raise MusicError("FFmpeg was not found.")
+    ensure_opus()
     before = "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
     if agent:
         before += f" -user_agent {shlex.quote(agent)}"
+    if headers:  # the other headers the site wants with the stream (Referer, Cookie...)
+        before += " -headers " + shlex.quote("".join(f"{k}: {v}\r\n" for k, v in headers.items()))
     loop = asyncio.get_running_loop()
 
     log, started = tempfile.TemporaryFile(), time.monotonic()
@@ -6925,7 +6716,7 @@ def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str],
         voice.play(discord.PCMVolumeTransformer(source, volume=volume), after=finished)
     except discord.opus.OpusNotLoaded:  # host without the Opus library: let FFmpeg encode instead
         source.cleanup()
-        voice.play(discord.FFmpegOpusAudio(address, executable=program, before_options=before,
+        voice.play(discord.FFmpegOpusAudio(address, executable=program, before_options=before, bitrate=128, codec="libopus",
                                            options=f"-vn -filter:a volume={volume}"), after=finished)
     except discord.ClientException:
         source.cleanup()
@@ -6954,7 +6745,7 @@ async def start_song(guild: discord.Guild, song: dict, ticket: int):
         if not voice or not voice.is_connected():
             data["loading"] = False
             return
-        start_audio(guild, voice, address, agent, data["volume"])
+        start_audio(guild, voice, address, agent, data["volume"], song.get("headers"))
     except Exception as error:
         if ticket != data["ticket"]:
             return
@@ -7751,7 +7542,7 @@ def dashboard_embed(guild: discord.Guild, page: str) -> discord.Embed:
                   ("Boost message", "boost", "greetset"), ("Tickets", "ticket", "ticketsetup"),
                   ("Recruit message", "recruiting", "recruitset"), ("Announcements", "announce", "announceset"),
                   ("Role logs", "role_logs", "rolelogs"), ("Report and suggestions", "inbox", "settings"),
-                  ("Server logs", "server_logs", "logs-config"), ("Automod", "automod", "automod-setup"), ("AI chat", "ai", "ai chat")]
+                  ("Server logs", "server_logs", "logs-config"), ("Automod", "automod", "automod-setup")]
         text = "\n".join(f"{e('Tick' if get_setting(guild.id, key) else 'disabled')} **{label}** | `{command}`"
                          for label, key, command in checks) + "\n\nA tick means settings are saved."
     elif page == "stats":
@@ -10214,9 +10005,6 @@ async def trigger_listener(message: discord.Message):
         return  # that is a command
     if (await bot.get_context(message)).valid or automod_check(message):
         return
-    ai_cfg = get_setting(message.guild.id, "ai") or {}
-    if ai_cfg.get("enabled") and ai_cfg.get("channel") == message.channel.id:
-        return  # the AI already answers here
     phrase, response = found
     key, now = (message.channel.id, phrase), time.monotonic()
     if now - trigger_last.get(key, -TRIGGER_COOLDOWN) < TRIGGER_COOLDOWN:
@@ -12234,10 +12022,6 @@ HELP_PAGES = {
         ("rolelogs", "<#channel>", "Promote and demote logs"), ("prefix", "<new>", "Change prefix"),
         ("noprefix", "[on|off]", "Commands without prefix (admin)"),
         ("noprefixbanned", "[#channel]", "Ban or allow a channel (admin)")]),
-    "AI": ("\U0001F916", [
-        ("ai chat", "<#channel>", "Set AI channel (admin)"), ("ai true", "", "Turn AI on (admin)"),
-        ("ai false", "", "Turn AI off (admin)"), ("ai image", "<image> [describe: text]", "Describe an image"),
-        ("ai", "", "AI status (admin)")]),
     "Community": ("\U0001F4AC", [
         ("report", "[@user]", "Report to staff"), ("suggest", "", "Suggest with voting"),
         ("feedback", "", "Send feedback"), ("event-create", "", "Create event"),
@@ -12317,7 +12101,6 @@ HELP_ICONS = {
     "play": "resume", "skip": "white_next", "pause": "pause", "resume": "resume", "stop": "wccrossmar",
     "queue": "page", "nowplaying": "white_musicnote", "volume": "unmute", "panel": "music", "banwhitelist": "security",
     "soundtest": "unmute", "banwhitelist add": "limit", "banwhitelist remove": "disabled",
-    "ai": "automod", "ai chat": "page", "ai true": "Enabled", "ai false": "disabled", "ai image": "page",
     "howgay": "rex_love",
     "embed": "page", "announce": "live", "announceset": "gears",
     "help": "gears", "ping": "latency", "si": "crown", "mc": "family", "userinfo": "profile", "avatar": "white_people",
@@ -12363,7 +12146,7 @@ HELP_PAGES.update({name: (icon, entries) for (name, entries), icon in zip(EXTRA_
 ALL_PAGE = "All Categories"
 PAGE_ICONS = {
     ALL_PAGE: "gears", "General": "friends", "Moderation": "moderation", "Tickets": "ticket", "Fun": "TADAA",
-    "Greet": "greet", "Recruiting": "friends", "Setup": "developer", "AI": "automod",
+    "Greet": "greet", "Recruiting": "friends", "Setup": "developer",
     "Mod Tools": "moderation",
     "Community": "friends", "Utility": "gears", "Panels": "reactionrole", "Economy": "vip", "Music": "music",
     "Triggers": "automod", "Tools": "developer", "Owner": "crown", "Antinuke": "security", "DM": "greet",
@@ -12380,7 +12163,7 @@ CATEGORY_INFO = {
     "General": "Help, ping, info and invites", "Moderation": "Ban, kick, timeout, warn, purge",
     "Mod Tools": "Extra moderation and lockdown tools", "Tickets": "Support panel and ticket tools",
     "Fun": "Jokes, ratings and small fun commands", "Greet": "Welcome, leave and boost messages",
-    "Recruiting": "Recruits, board and server tag", "Setup": "Server setup menus", "AI": "Chat and image AI",
+    "Recruiting": "Recruits, board and server tag", "Setup": "Server setup menus",
     "Community": "Polls, suggestions and events", "Utility": "Handy tools", "Panels": "Roles, verify, rules and voice panels",
     "Economy": "Coins, shop and bank", "Triggers": "Type this, get that reply",
     "Tools": "Extra bot tools", "Music": "Play songs in voice", "Server Setup": "Levels, birthdays, stickies and stats",
@@ -12540,7 +12323,7 @@ HELP_MODULES = [
     ("Setup Menus", "setup", "\u2699\uFE0F", "Server setup menus", ["Setup"]),
     ("Server Setup", "setup", "\u2699\uFE0F", "Levels, birthdays, stickies and stats", ["Server Setup"]),
     ("Server Tools", "setup", "\u2699\uFE0F", "Server information and management", ["Server Tools"]),
-    ("AI & Tools", "ai", "\U0001F916", "Chat and image AI, extra tools", ["AI", "Tools"]),
+    ("Tools", "ai", "\U0001F527", "Extra tools", ["Tools"]),
     ("Owner", "owner", "\U0001F451", "Bot owner commands", ["Owner"]),
 ]
 _SETUP_WORDS = ("setup", "set", "panel", "config", "add", "remove", "enable", "disable", "toggle", "create", "delete",
@@ -13008,6 +12791,8 @@ def build_card(content, embeds, view, base=None) -> discord.ui.LayoutView:
         if last is None:
             last = discord.ui.Container()
             containers.append(last)
+        while last.children and isinstance(last.children[-1], discord.ui.Separator):
+            last.remove_item(last.children[-1])  # an old edit already added the divider above the menu: never stack another
         if len(last.children):
             last.add_item(discord.ui.Separator())
         for group in _view_rows(inner):
