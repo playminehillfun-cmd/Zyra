@@ -7255,15 +7255,15 @@ VOICE_FAILED = ("I could not join your voice channel. Check my permissions, requ
                 "(discord.py[voice]) and the console.")
 
 
-# ---------------- Text to speech (!tts enable / !tts disable) ----------------
-# Everyone who turns it on gets a random voice (male or female) that is saved for good, so a person always sounds the same.
+# ---------------- Text to speech (!tts join / !tts leave) ----------------
+# While the bot is in a voice channel in tts mode it reads out everyone's messages from that channel's chat.
+# Every person gets a random male or female voice that is saved for good, so they always sound the same.
 TTS_VOICES = {
     "male": ["en-US-GuyNeural", "en-US-ChristopherNeural", "en-US-EricNeural", "en-US-AndrewNeural", "en-GB-RyanNeural"],
     "female": ["en-US-JennyNeural", "en-US-AriaNeural", "en-US-AvaNeural", "en-US-EmmaNeural", "en-GB-SoniaNeural"],
 }
-TTS_MAX_QUEUE = 5
+TTS_MAX_QUEUE = 8
 TTS_MAX_CHARS = 250
-TTS_IDLE_LEAVE = 120  # seconds of silence before a bot that only joined for tts leaves again
 tts_state = {}
 tts_cooldown = {}
 
@@ -7271,7 +7271,7 @@ tts_cooldown = {}
 def tts_data(guild_id: int) -> dict:
     data = tts_state.get(guild_id)
     if data is None:
-        data = tts_state[guild_id] = {"queue": [], "task": None, "stamp": 0, "joined": False}
+        data = tts_state[guild_id] = {"queue": [], "task": None, "active": False}
     return data
 
 
@@ -7290,16 +7290,6 @@ def tts_voice_of(user_id: int) -> str:
     return voice
 
 
-def tts_is_on(guild_id: int, user_id: int) -> bool:
-    row = db.execute("SELECT enabled FROM tts_users WHERE guild_id=? AND user_id=?", (guild_id, user_id)).fetchone()
-    return bool(row and row[0])
-
-
-def tts_set(guild_id: int, user_id: int, on: bool):
-    db.execute("INSERT OR REPLACE INTO tts_users VALUES (?, ?, ?)", (guild_id, user_id, 1 if on else 0))
-    db.commit()
-
-
 def tts_clean(message: discord.Message) -> str:
     text = message.clean_content
     text = re.sub(r"https?://\S+", "link", text)
@@ -7316,25 +7306,10 @@ def tts_remove(path: str):
         pass
 
 
-async def tts_idle_leave(guild: discord.Guild, stamp: int):
-    await asyncio.sleep(TTS_IDLE_LEAVE)
-    data = tts_data(guild.id)
-    voice, music = guild.voice_client, music_data(guild.id)
-    if data["stamp"] != stamp or not data["joined"] or not voice or not voice.is_connected():
-        return
-    if data["queue"] or voice.is_playing() or voice.is_paused() or music["loading"] or music["queue"] or music["now"]:
-        return
-    data["joined"] = False
-    try:
-        await voice.disconnect()
-    except discord.HTTPException:
-        pass
-
-
 async def tts_worker(guild: discord.Guild):
     data, loop = tts_data(guild.id), asyncio.get_running_loop()
     try:
-        while data["queue"]:
+        while data["queue"] and data["active"]:
             voice, music = guild.voice_client, music_data(guild.id)
             if not voice or not voice.is_connected() or voice.is_playing() or voice.is_paused() or music["loading"]:
                 data["queue"].clear()  # music has the voice channel right now
@@ -7375,22 +7350,21 @@ async def tts_worker(guild: discord.Guild):
                 voice.stop()
     finally:
         data["task"] = None
-        data["stamp"] += 1
         play_next(guild)  # music that waited for the voice goes on
-        if data["joined"]:
-            loop.create_task(tts_idle_leave(guild, data["stamp"]))
 
 
 @bot.listen("on_message")
 async def tts_listener(message: discord.Message):
     if edge_tts is None or not message.guild or message.author.bot or not message.content:
         return
-    member = message.author
-    if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
+    guild, member = message.guild, message.author
+    data = tts_data(guild.id)
+    voice = guild.voice_client
+    if not data["active"] or not voice or not voice.is_connected():
         return
-    if message.channel.id != member.voice.channel.id:  # only the chat of the voice channel the person is in
+    if not isinstance(member, discord.Member) or not member.voice or member.voice.channel != voice.channel:
         return
-    if not tts_is_on(message.guild.id, member.id):
+    if message.channel.id != voice.channel.id:  # the chat of the voice channel the bot is in
         return
     if (await bot.get_context(message)).valid or noprefix_command(bot, message.content):
         return
@@ -7398,64 +7372,78 @@ async def tts_listener(message: discord.Message):
     if not re.search(r"\w", text):
         return
     now = time.monotonic()
-    if now - tts_cooldown.get(member.id, 0) < 2:
+    if now - tts_cooldown.get(member.id, 0) < 1.5:
         return
     tts_cooldown[member.id] = now
-    guild, data, music = message.guild, tts_data(message.guild.id), music_data(message.guild.id)
+    music = music_data(guild.id)
     if len(data["queue"]) >= TTS_MAX_QUEUE:
         return
-    voice = guild.voice_client
-    if voice and voice.is_connected():
-        if voice.channel != member.voice.channel:
-            return
-        if (voice.is_playing() or voice.is_paused() or music["loading"]) and not data["task"]:
-            return  # a song is playing, tts waits for a free moment
-    else:
-        perms = member.voice.channel.permissions_for(guild.me)
-        if not (perms.connect and perms.speak) or voice_missing() or not ffmpeg_path():
-            return
-        try:
-            async with music["lock"]:
-                await join_voice(guild, member.voice.channel)
-            data["joined"] = True
-        except Exception as error:
-            print(f"TTS could not join voice: {error!r}")
-            return
+    if (voice.is_playing() or voice.is_paused() or music["loading"]) and not data["task"]:
+        return  # a song is playing, tts waits for a free moment
     data["queue"].append((tts_voice_of(member.id), text))
     if not data["task"]:
         data["task"] = asyncio.get_running_loop().create_task(tts_worker(guild))
 
 
-def tts_card(ctx: commands.Context, title: str, text: str) -> discord.Embed:
+def tts_card(title: str, text: str) -> discord.Embed:
     return simple_card(title, text, "music")
 
 
 @bot.group(name="tts", invoke_without_command=True)
 @commands.guild_only()
 async def cmd_tts(ctx: commands.Context):
-    voice = tts_voice_of(ctx.author.id) if tts_is_on(ctx.guild.id, ctx.author.id) else None
-    state = f"**On.** Your voice is **{tts_gender(voice)}** (`{voice}`)." if voice else "**Off.**"
-    await ctx.send(embed=tts_card(ctx, "Text to Speech", f"{state}\nUse `{ctx.clean_prefix}tts enable` or `{ctx.clean_prefix}tts disable`."),
-                   allowed_mentions=NO_PINGS)
+    await ctx.send(st(f"Use `{ctx.clean_prefix}tts join` to make me read the voice chat aloud, and `{ctx.clean_prefix}tts leave` to stop."))
 
 
-@cmd_tts.command(name="enable", aliases=["on"])
+@cmd_tts.command(name="join")
 @commands.guild_only()
-async def cmd_tts_enable(ctx: commands.Context):
+async def cmd_tts_join(ctx: commands.Context):
     if edge_tts is None:
         return await ctx.send(st("I need the edge-tts package for this. Add the line  edge-tts  to requirements.txt and restart."))
-    voice = tts_voice_of(ctx.author.id)
-    tts_set(ctx.guild.id, ctx.author.id, True)
-    await ctx.send(embed=tts_card(ctx, "Text to Speech On", (
-        f"Your messages are now read aloud. Your voice is **{tts_gender(voice)}** (`{voice}`) and stays the same every time.\n"
-        "Join a voice channel and type in **that voice channel's chat**. I join by myself.")), allowed_mentions=NO_PINGS)
+    member, guild = ctx.author, ctx.guild
+    if not member.voice or not member.voice.channel:
+        return await ctx.send(st("Join a voice channel first, then use this command."))
+    channel = member.voice.channel
+    voice, music, state = guild.voice_client, music_data(guild.id), tts_data(guild.id)
+    if voice and voice.is_connected() and voice.channel != channel and (voice.is_playing() or voice.is_paused() or music["loading"]):
+        return await ctx.send(st("I am already playing in another voice channel."))
+    perms = channel.permissions_for(guild.me)
+    if not (perms.connect and perms.speak):
+        return await ctx.send(st("I need the Connect and Speak permissions in your voice channel."))
+    if not ffmpeg_path():
+        return await ctx.send(st("I need FFmpeg. Add imageio-ffmpeg to requirements.txt and restart."))
+    missing = voice_missing()
+    if missing:
+        return await ctx.send(st(f"I need {', '.join(missing)} for sound. Update requirements.txt and restart."))
+    try:
+        async with music["lock"]:
+            await join_voice(guild, channel)
+    except Exception as error:
+        print(f"TTS could not join voice: {error!r}")
+        return await ctx.send(st(VOICE_FAILED))
+    state["active"] = True
+    await ctx.send(embed=tts_card("Text to Speech", (
+        f"I joined {channel.mention} and I read out **everyone's** messages from this voice channel's chat. "
+        "Each person has their own random male or female voice that stays the same.\n"
+        f"Use `{ctx.clean_prefix}tts leave` to stop.")), allowed_mentions=NO_PINGS)
 
 
-@cmd_tts.command(name="disable", aliases=["off"])
+@cmd_tts.command(name="leave")
 @commands.guild_only()
-async def cmd_tts_disable(ctx: commands.Context):
-    tts_set(ctx.guild.id, ctx.author.id, False)
-    await ctx.send(embed=tts_card(ctx, "Text to Speech Off", "I will not read your messages any more. Your voice is saved for next time."),
+async def cmd_tts_leave(ctx: commands.Context):
+    guild, state, data = ctx.guild, tts_data(ctx.guild.id), music_data(ctx.guild.id)
+    voice = guild.voice_client
+    if not state["active"] and not (voice and voice.is_connected()):
+        return await ctx.send(st("I am not reading anything right now."))
+    state["active"] = False
+    state["queue"].clear()
+    if voice and voice.is_connected() and not (data["queue"] or data["now"] or data["loading"]):
+        if voice.is_playing():
+            voice.stop()
+        await voice.disconnect()
+        return await ctx.send(embed=tts_card("Text to Speech", "I left the voice channel. Use `tts join` to bring me back."),
+                              allowed_mentions=NO_PINGS)
+    await ctx.send(embed=tts_card("Text to Speech", "I stopped reading messages. Music is still playing, so I stay in the channel."),
                    allowed_mentions=NO_PINGS)
 
 
@@ -12656,7 +12644,7 @@ HELP_PAGES = {
         ("play", "[name, link or file]", "Music panel and play (voice chat only)"), ("skip", "", "Next song"), ("pause", "", "Pause"),
         ("resume", "", "Resume"), ("stop", "", "Stop and leave"), ("queue", "", "Show the queue"),
         ("nowplaying", "", "Current song"), ("volume", "<1-100>", "Set volume"),
-        ("tts enable", "", "Read your messages aloud in voice chat"), ("tts disable", "", "Stop reading your messages"),
+        ("tts join", "", "Join your voice channel and read everyone's chat aloud"), ("tts leave", "", "Stop and leave"),
         ("soundtest", "", "Test voice (admin, {prefix} only)")]),
     "Server Setup": ("\u2699\uFE0F", [
         ("setup", "", "One menu for all setup panels"), ("level", "[@user]", "Your rank"), ("level top", "", "XP leaders"),
