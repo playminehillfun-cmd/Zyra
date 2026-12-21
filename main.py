@@ -40,6 +40,17 @@ except ImportError:  # no requirements.txt entry needed: install the PostgreSQL 
         import psycopg2.extensions
     except ImportError:
         raise SystemExit("Could not install psycopg2-binary. Add the line  psycopg2-binary  to requirements.txt.")
+try:
+    import PIL  # Pillow draws the bot's emoji icons
+except ImportError:
+    import subprocess
+    for _extra in ([], ["--break-system-packages"]):
+        if subprocess.call([sys.executable, "-m", "pip", "install", "--quiet", "Pillow", *_extra]) == 0:
+            break
+    try:
+        import PIL
+    except ImportError:
+        print("Could not install Pillow, so emojis will not load. Add the line  Pillow  to requirements.txt.")
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -13727,7 +13738,7 @@ async def emojilist_command(ctx: commands.Context):
 
 @bot.command(name="emojiload")
 async def emojiload_command(ctx: commands.Context):
-    """Owner only: uploads the white emoji pack now (every missing shvam_ emoji)."""
+    """Owner only: uploads the white emoji pack now (every missing sx_ emoji)."""
     if not is_bot_owner(ctx.author.id):
         return
     await ctx.send("Uploading the white emoji pack. This takes a few minutes the first time.")
@@ -13737,10 +13748,10 @@ async def emojiload_command(ctx: commands.Context):
 
 @bot.command(name="emojiclean")
 async def emojiclean_command(ctx: commands.Context, confirm: str = ""):
-    """Owner only: deletes every old application emoji (everything that is not an ic_ emoji)."""
+    """Owner only: deletes every old application emoji (everything that is not an ic_ or sx_ emoji)."""
     if not is_bot_owner(ctx.author.id):
         return
-    old = [x for x in await bot.fetch_application_emojis() if not x.name.lower().startswith("ic_")]
+    old = [x for x in await bot.fetch_application_emojis() if not x.name.lower().startswith(("ic_", "sx_"))]  # sx_ is the pack in use
     if confirm.lower() != "confirm":
         return await ctx.send(f"{len(old)} old emojis would be deleted. Run `{ctx.clean_prefix}emojiclean confirm` to delete them.")
     done = 0
