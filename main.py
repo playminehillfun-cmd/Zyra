@@ -330,20 +330,38 @@ def delete_setting(guild_id: int, key: str):
 
 
 # ---------------- Theme ----------------
-NO_LINE = 0x2B2D31  # Discord dark embed background: the side line of an embed becomes invisible
+DEFAULT_COLOR = 0x191A19  # the color of every embed and card that has no color of its own
+OLD_DEFAULT_COLOR = 0x2B2D31  # may still be saved in settings from before: treated as the default
+NO_LINE = DEFAULT_COLOR  # the rest of the code uses this name for "no color was chosen"
+
+
+def use_color(color):
+    """The chosen color, or the default when there is none."""
+    if color is None or getattr(color, "value", color) == OLD_DEFAULT_COLOR:
+        return DEFAULT_COLOR
+    return color
+
 
 _embed_init_original = discord.Embed.__init__
+_container_init_original = discord.ui.Container.__init__
 
 
-def _embed_init_hidden_line(self, *args, **kwargs):
-    """Embeds made without a color get the hidden line. A chosen color is kept."""
-    if kwargs.get("color") is None and kwargs.get("colour") is None:
-        kwargs.pop("colour", None)
-        kwargs["color"] = NO_LINE
+def _embed_init_default_color(self, *args, **kwargs):
+    color = kwargs.pop("color", None)
+    colour = kwargs.pop("colour", None)
+    kwargs["color"] = use_color(color if color is not None else colour)
     _embed_init_original(self, *args, **kwargs)
 
 
-discord.Embed.__init__ = _embed_init_hidden_line
+def _container_init_default_color(self, *args, **kwargs):
+    color = kwargs.pop("accent_color", None)
+    colour = kwargs.pop("accent_colour", None)
+    kwargs["accent_colour"] = use_color(colour if colour is not None else color)
+    _container_init_original(self, *args, **kwargs)
+
+
+discord.Embed.__init__ = _embed_init_default_color
+discord.ui.Container.__init__ = _container_init_default_color
 
 # Six themes: "ascend" (default, black and white like the Ascend logo), "frwr", "black", "white", "novamochi" and "zyra".
 # To use another, put BOT_THEME=white (or zyra) in .env and restart.
@@ -857,7 +875,7 @@ def greet_container(member: Optional[discord.Member], cfg: dict, limit: int = 40
         texts[key] = texts[key][:max(left, 0)]
         left -= len(texts[key])
     color = cfg.get("color")
-    container = discord.ui.Container(accent_colour=None if color in (None, NO_LINE) else discord.Colour(color))
+    container = discord.ui.Container(accent_colour=use_color(color))
     added = False
 
     thumb = cfg.get("thumbnail") or (None if plain or member is None else member.display_avatar.url)
@@ -910,14 +928,14 @@ def greet_container(member: Optional[discord.Member], cfg: dict, limit: int = 40
     return container
 
 
-EMBED_STYLE_COLOR = 0x8B5CF6   # side line of the embed style when no color was chosen (purple, like the crown)
+EMBED_STYLE_COLOR = DEFAULT_COLOR   # side line of the embed style when no color was chosen
 CARD_WIDTHS = {"small": 0, "medium": 70, "large": 170}  # invisible characters that make the card fill the chat width
 EMBED_WIDTHS = {"small": 0, "medium": 25, "large": 90}  # invisible characters that make the embed wider
 
 
 def embed_color(cfg: dict) -> int:
     color = cfg.get("color")
-    return EMBED_STYLE_COLOR if color in (None, NO_LINE) else color
+    return use_color(color)
 
 
 def greet_embed(member: Optional[discord.Member], cfg: dict, plain: bool = False) -> discord.Embed:
@@ -1064,7 +1082,7 @@ async def open_ticket(interaction: discord.Interaction, ticket_type: str, reset_
     types = cfg.get("types") or ["Support"]
     if reset_menu:  # the new dropdown panel: repost it in place so the same category can be picked again
         try:
-            await interaction.message.edit(view=ticket_panel_layout(guild, types, cfg.get("panel_msg") or DEFAULT_PANEL_MSG, cfg))
+            await refresh_ticket_panel(interaction.message, guild, types, cfg)
         except (discord.HTTPException, AttributeError):
             pass
     if reset_dropdown:  # old panels: reset the dropdown so the same option can be picked again
@@ -1110,8 +1128,9 @@ async def open_ticket(interaction: discord.Interaction, ticket_type: str, reset_
     for key, value in {"{user}": user.mention, "{type}": type_name, "{server}": guild.name}.items():
         text = text.replace(key, value)
     if answers:  # the questions and answers go ABOVE the ticket message, inside the same card
-        qa = "\n\n".join(f"**{question}**\n{answer}" for question, answer in answers)
-        text = f"### Questions\n{fit(qa, max(300, 3900 - len(text)))}\n\n{text}"
+        qa = "\n".join(f"**{number}. {question}**\n> {answer.replace(chr(10), chr(10) + '> ')}"
+                       for number, (question, answer) in enumerate(answers, 1))
+        text = f"### Questions\n{fit(qa, max(300, 3900 - len(text)))}\n{text}"
     db.execute("INSERT OR REPLACE INTO ticket_cards VALUES (?, ?, ?)", (channel.id, type_name, text[:4096]))
     db.commit()
     embed = ticket_card(type_name, text, cfg, user.display_avatar.url)  # opener's avatar until someone claims
@@ -1175,7 +1194,7 @@ async def start_ticket(interaction: discord.Interaction, ticket_type: str, reset
     await interaction.response.send_modal(TicketQuestionsModal(ticket_type, questions))
     try:  # reset the panel now, so the same category can be picked again even if the form is closed
         if reset_menu:
-            await interaction.message.edit(view=ticket_panel_layout(guild, types, cfg.get("panel_msg") or DEFAULT_PANEL_MSG, cfg))
+            await refresh_ticket_panel(interaction.message, guild, types, cfg)
         if reset_dropdown:
             await interaction.message.edit(view=TicketPanelView(types))
     except (discord.HTTPException, AttributeError):
@@ -1184,12 +1203,13 @@ async def start_ticket(interaction: discord.Interaction, ticket_type: str, reset
 
 def ticket_card(type_name: str, body: str, cfg: dict, avatar_url: Optional[str]) -> discord.Embed:
     """The card inside a ticket: avatar thumbnail (opener, or the claimer), optional big image and theme color."""
-    embed = card(title=f"{type_name} Ticket"[:256], icon="ticket", description=body[:4096], color=EMBED_COLOR)
+    embed = card(title=f"{type_name} Ticket"[:256], icon="ticket", description=body[:4096], color=embed_color(cfg))
     if avatar_url:
         embed.set_thumbnail(url=avatar_url)
     if cfg.get("ticket_image"):
         embed.set_image(url=cfg["ticket_image"])
     embed.accent = cfg.get("color")
+    embed.keep_embed = True  # ticket messages stay ordinary embeds, even when the rest of the bot uses cards
     return embed
 
 
@@ -1286,6 +1306,40 @@ def ticket_panel_layout(guild: discord.Guild, types: list, text: str, look: Opti
     else:  # dropdown menu (default)
         layout.add_item(discord.ui.ActionRow(TicketMenuSelect(options)))
     return layout
+
+
+def ticket_panel_kwargs(guild: discord.Guild, types: list, text: str, look: Optional[dict] = None) -> dict:
+    """The panel as an ordinary embed with the category buttons or menu under it (send/edit arguments)."""
+    look = look or {}
+    embed = Card(description=ic(text.replace("{server}", guild.name))[:3500], color=embed_color(look))
+    embed.set_footer(text=guild.name)
+    if look.get("thumbnail"):
+        embed.set_thumbnail(url=look["thumbnail"])
+    if look.get("image"):
+        embed.set_image(url=look["image"])
+    embed.keep_embed = True
+    view = discord.ui.View(timeout=None)
+    buttons, options = [], []
+    for index, raw in enumerate(types[:MAX_TYPES]):
+        emoji, name = split_type(raw)
+        buttons.append(TicketOpenButton(index, name, emoji))
+        options.append(discord.SelectOption(label=name[:100], value=str(index), emoji=emoji,
+                                            description=type_desc(raw)[:100] or None))
+    if (look.get("panel_style") or "menu") == "buttons":
+        for button in buttons[:25]:
+            view.add_item(button)
+    else:
+        view.add_item(TicketMenuSelect(options))
+    return {"embed": embed, "view": view}
+
+
+async def refresh_ticket_panel(message: discord.Message, guild: discord.Guild, types: list, cfg: dict):
+    """Draws the panel again in place. Old panels made as cards stay cards, new ones are embeds."""
+    text = cfg.get("panel_msg") or DEFAULT_PANEL_MSG
+    if message.flags.components_v2:
+        await message.edit(view=ticket_panel_layout(guild, types, text, cfg))
+    else:
+        await message.edit(**ticket_panel_kwargs(guild, types, text, cfg))
 
 
 def ticket_is_staff(user: discord.Member, cfg: Optional[dict]) -> bool:
@@ -2505,7 +2559,7 @@ class TicketLookModal(discord.ui.Modal, title="Ticket Theme and Images"):
         self.setup = setup
         color = setup.look.get("color")
         self.color_input = discord.ui.TextInput(
-            label="Theme color (hex, empty = no color line)", required=False, max_length=7,
+            label="Theme color (hex, empty = default)", required=False, max_length=7,
             default=f"#{color:06x}" if color not in (None, NO_LINE) else "")
         self.thumb_input = discord.ui.TextInput(
             label="Panel thumbnail URL (empty = none)", required=False, max_length=1000,
@@ -2574,7 +2628,7 @@ class TicketSetupView(SetupView):
                  for t in self.types if self.type_questions.get(split_type(t)[1].lower())]
         embed.add_field(name="Ticket questions", value=", ".join(asked)[:500] or "None (press Messages and Questions)", inline=False)
         look = self.look
-        shown = "#%06x" % look["color"] if look.get("color") not in (None, NO_LINE) else "None"
+        shown = "#%06x" % look["color"] if look.get("color") not in (None, NO_LINE, OLD_DEFAULT_COLOR) else "#191a19"
         embed.add_field(name="Theme and images", value=(
             f"Theme color: {shown}\n"
             f"Panel thumbnail: {'Set' if look.get('thumbnail') else 'None'}\n"
@@ -2646,7 +2700,7 @@ class TicketSetupView(SetupView):
 
         await interaction.response.defer()
         try:
-            await panel.send(view=ticket_panel_layout(guild, self.types, self.panel_msg, {**self.look, "panel_style": self.panel_style}),
+            await panel.send(**ticket_panel_kwargs(guild, self.types, self.panel_msg, {**self.look, "panel_style": self.panel_style}),
                              allowed_mentions=NO_PINGS)
         except discord.HTTPException as e:
             return await interaction.followup.send(st(f"Could not post the panel: {e}"), ephemeral=True)
@@ -4911,25 +4965,31 @@ def format_text(text: str, guild: discord.Guild) -> str:
     return use_server_emojis(text.replace("\\n", "\n"), guild).strip()
 
 
-class EmbedFlags(commands.FlagConverter):
-    msg: Optional[str] = commands.flag(default=None, positional=True, description="Message text, use \\n for a new line")
-    color: Optional[str] = commands.flag(default=None, description="Hex color like #ff0000 (default: no color line)")
+def split_color(text: str) -> tuple:
+    """"#ff0000 hello" -> (0xff0000, "hello"). Without a color at the start the whole text is kept."""
+    text = (text or "").strip()
+    match = re.match(r"(#[0-9a-fA-F]{6})(?:\s+|$)", text)
+    if not match:
+        return EMBED_COLOR, text
+    return parse_color(match.group(1)), text[match.end():]
 
 
-@mod_command("embed", "Send a message as an embed", manage_messages=True)
-async def embed_command(ctx: commands.Context, *, flags: EmbedFlags):
+@mod_command("embed", "Send an embed: #color text", manage_messages=True)
+@app_commands.describe(text="#ff0000 your text (use \\n for a new line). Example: #ff0000 Hello")
+async def embed_command(ctx: commands.Context, *, text: str = ""):
+    if not text.strip():
+        return await ctx.send(st(f"Use `{ctx.clean_prefix}embed #color text`."), ephemeral=True)
     if not ctx.channel.permissions_for(ctx.author).manage_messages:
         return await ctx.send(st("You cannot manage messages in this channel."), ephemeral=True)
-    color = parse_color(flags.color)
-    if color is None:
-        return await ctx.send(st("Invalid color. Use hex like `#ff0000`."), ephemeral=True)
-    text = format_text(flags.msg or "", ctx.guild)
+    color, text = split_color(text)
+    text = format_text(text, ctx.guild)
     if not 1 <= len(text) <= 4096:
         return await ctx.send(st("Enter a message of 1 to 4096 characters."), ephemeral=True)
     if not ctx.channel.permissions_for(ctx.guild.me).embed_links:
         return await ctx.send(st("I need the Embed Links permission here."), ephemeral=True)
 
-    embed = discord.Embed(description=text, color=color)
+    embed = BareEmbed(description=text, color=color)
+    embed.keep_embed = True  # stays a real embed, even when the rest of the bot uses cards
     if ctx.interaction:
         await ctx.defer(ephemeral=True)
         await ctx.channel.send(embed=embed, allowed_mentions=NO_PINGS)
@@ -5665,7 +5725,9 @@ class BuilderMixin:
         return [link_button(b) for b in self.links[:MAX_GREET_BUTTONS]]
 
     def embed(self) -> discord.Embed:
-        return greet_embed(None, self.card_cfg(), plain=True)
+        embed = greet_embed(None, self.card_cfg(), plain=True)
+        embed.keep_embed = True  # the builder shows and sends a real embed, not a card
+        return embed
 
     def controls(self, rows=(None, None, None)) -> list:
         """The channel menu, the edit buttons and the Send button, as three groups (one per row)."""
@@ -5885,6 +5947,31 @@ async def cmd_embed_builder(ctx: commands.Context):
 async def cmd_card_builder(ctx: commands.Context):
     view = CardBuilderView(ctx.author.id, ctx.channel.id)
     view.message = await ctx.send(view=view, allowed_mentions=NO_PINGS)
+
+
+@bot.command(name="card", help="Send a card: !card #color text")
+@commands.has_guild_permissions(manage_messages=True)
+@commands.guild_only()
+async def card_command(ctx: commands.Context, *, text: str = ""):
+    if not text.strip():
+        return await ctx.send(st(f"Use `{ctx.clean_prefix}card #color text`."))
+    if not ctx.channel.permissions_for(ctx.author).manage_messages:
+        return await ctx.send(st("You cannot manage messages in this channel."))
+    color, text = split_color(text)
+    text = format_text(text, ctx.guild)
+    if not 1 <= len(text) <= 4000:
+        return await ctx.send(st("Enter a message of 1 to 4000 characters."))
+    view = discord.ui.LayoutView(timeout=None)
+    for item in greet_items(None, {"description": text, "color": color}, plain=True):
+        view.add_item(item)
+    await ctx.send(view=view, allowed_mentions=NO_PINGS)
+    try:
+        await ctx.message.delete()
+    except discord.HTTPException:
+        pass
+
+
+NOPREFIX_NEVER.add("card")  # a common word in chat
 
 
 # ---------------- Report, suggest, feedback ----------------
@@ -12017,7 +12104,7 @@ HELP_PAGES = {
         ("unrecruit", "<@user>", "Remove team role and tag, and one recruit"),
         ("recruitboard", "", "Top recruiters: daily, 3 days, weekly, monthly")]),
     "Setup": ("\u2699\uFE0F", [
-        ("embed", "[color: #hex] msg: <text>", "Send embed"), ("announce", "<message>", "Announce"),
+        ("embed", "[#color] [text]", "Send embed"), ("card", "[#color] [text]", "Send card"), ("announce", "<message>", "Announce"),
         ("announceset", "<#channel> <@role>", "Announce setup"),
         ("rolelogs", "<#channel>", "Promote and demote logs"), ("prefix", "<new>", "Change prefix"),
         ("noprefix", "[on|off]", "Commands without prefix (admin)"),
@@ -12644,8 +12731,7 @@ async def help_autocomplete(interaction: discord.Interaction, current: str):
 def embed_to_container(em: discord.Embed) -> discord.ui.Container:
     """Turns an embed into a card: title (with picture), divider, text, fields, footer. No color line."""
     accent = getattr(em, "accent", None)
-    container = discord.ui.Container(accent_colour=discord.Colour(accent)) if accent not in (None, NO_LINE) \
-        else discord.ui.Container()
+    container = discord.ui.Container(accent_colour=use_color(accent))
     lines = ic(em.description or "").split("\n")
     head = None
     if lines and lines[0].startswith("## "):
@@ -12755,7 +12841,7 @@ def containers_from_message(message) -> list:
     out = []
     for part in message.components:
         if part.type == T.container:
-            container = discord.ui.Container()
+            container = discord.ui.Container(accent_colour=getattr(part, "accent_colour", None))
             for child in part.children:
                 copy(child, container)
             out.append(container)
@@ -12839,7 +12925,7 @@ def style_mode() -> str:
 def _color_embeds(kw: dict) -> None:
     """Embed style: an embed without a visible color gets the bot color."""
     for em in _flat(kw.get("embeds") or [kw.get("embed")]):
-        if em.color is None or em.color.value == NO_LINE:
+        if em.color is None or em.color.value == OLD_DEFAULT_COLOR:
             em.color = EMBED_STYLE_COLOR
 
 
@@ -12848,6 +12934,8 @@ def _as_cards(content, kw: dict, force: bool = False, base=None):
     if style_mode() == "embed" and not force:
         return None  # /style embed: everything stays an ordinary embed
     embeds = _flat(kw.get("embeds") or ([kw["embed"]] if kw.get("embed") else []))
+    if any(getattr(x, "keep_embed", False) for x in embeds):
+        return None  # ticket messages stay embeds
     view = kw.get("view")
     if isinstance(view, discord.ui.LayoutView) or kw.get("file") or kw.get("files") or kw.get("poll") or kw.get("stickers") \
             or kw.get("attachments"):
