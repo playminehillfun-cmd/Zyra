@@ -10,4 +10,5 @@ discord.py[voice]
 davey==0.1.7
 asyncpg
 python-dotenv
+edge-tts
 
