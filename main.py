@@ -756,14 +756,15 @@ def icon_art(mark: str) -> Optional[str]:
     return f"https://cdn.discordapp.com/emojis/{found.group(1)}.gif?size=128"
 
 
-def card(*, title: str, description: Optional[str] = None, icon: Optional[str] = None, ui: bool = False, **kwargs) -> Card:
+def card(*, title: str, description: Optional[str] = None, icon: Optional[str] = None, ui: bool = False,
+         plain: bool = False, **kwargs) -> Card:
     """Custom emojis do not show in embed titles, so the heading goes in the description."""
     title = str(title)
     for standard in ICONS:
         if title.startswith(standard):
             title = title[len(standard):].lstrip("\uFE0F ")
-    mark = (ie(icon) if ui else e(icon)) if icon else label_icon(title)
-    lines = [f"## {mark} {title[:200]}"]
+    mark = "" if plain else ((ie(icon) if ui else e(icon)) if icon else label_icon(title))
+    lines = [f"## {mark} {title[:200]}" if mark else f"## {title[:200]}"]  # plain: the title has no icon
     for line in (description or "").split("\n"):
         label = re.match(r"\*\*([^*:]+):\*\*", line)
         decorate = label and title.endswith("Setup")
@@ -1199,10 +1200,10 @@ def ticket_questions(cfg: dict, type_name: str) -> list:
     return [q for q in ((cfg or {}).get("type_questions") or {}).get(type_name.lower(), []) if q][:MAX_TICKET_QUESTIONS]
 
 
-def answers_text(answers: list, budget: int, heading: str = "Questions") -> tuple:
+def answers_text(answers: list, budget: int, heading: str = "Questions", icon: bool = True) -> tuple:
     """Questions and answers as clean text for an embed. Returns (text, cut) where cut is True when answers were shortened."""
     count = len(answers)
-    head = f"### {e('page')} {heading}\n"
+    head = f"### {e('page')} {heading}\n" if icon else f"### {heading}\n"
     room = max(400, budget - len(head))
     fixed = sum(len(question) + 45 for question, _ in answers)
     per_answer = max(80, (room - fixed) // max(count, 1))
@@ -1288,7 +1289,8 @@ class QuestionFlow:
             return await self.finish(interaction, [(q, self.answers.get(n, "")) for n, q in enumerate(self.questions)])
         done = sum(len(page) for page in self.pages[:index])
         embed = simple_card(self.title, f"Your answers to the first **{done}** of **{len(self.questions)}** questions are saved.\n"
-                                        f"Press **Continue** for part {index + 1} of {len(self.pages)}.", "page")
+                                        f"Press **Continue** for part {index + 1} of {len(self.pages)}.", "page",
+                           plain=self.title == "Application")
         embed.keep_embed = True
         await interaction.response.send_message(embed=embed, view=QuestionContinueView(self, index), ephemeral=True)
 
@@ -4333,6 +4335,8 @@ async def servericon(ctx: commands.Context):
 db.execute("CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, reason TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS ticket_blacklist (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id))")
 db.execute("CREATE TABLE IF NOT EXISTS ticket_claims (channel_id INTEGER PRIMARY KEY, staff_id INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS app_state (guild_id INTEGER PRIMARY KEY, closed INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS app_blacklist (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id))")
 db.execute("CREATE TABLE IF NOT EXISTS tts_voices (user_id INTEGER PRIMARY KEY, voice TEXT)")  # one voice per person, kept for good
 db.execute("CREATE TABLE IF NOT EXISTS tts_users (guild_id INTEGER, user_id INTEGER, enabled INTEGER, PRIMARY KEY (guild_id, user_id))")
 db.execute("CREATE TABLE IF NOT EXISTS mod_cases (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, action TEXT, reason TEXT, ts INTEGER)")
@@ -5601,13 +5605,13 @@ async def send_menu(ctx: commands.Context, view: OwnerView, embed: discord.Embed
     view.message = await ctx.send(embed=embed, view=view, allowed_mentions=NO_PINGS)
 
 
-def simple_card(title: str, text: str, icon: str, ui: bool = False) -> discord.Embed:
-    return card(title=title, icon=icon, description=text[:3900], color=EMBED_COLOR, ui=ui)
+def simple_card(title: str, text: str, icon: str, ui: bool = False, plain: bool = False) -> discord.Embed:
+    return card(title=title, icon=icon, description=text[:3900], color=EMBED_COLOR, ui=ui, plain=plain)
 
 
-def dm_embed(guild: Optional[discord.Guild], title: str, text: str, icon: str = "greet") -> discord.Embed:
+def dm_embed(guild: Optional[discord.Guild], title: str, text: str, icon: str = "greet", plain: bool = False) -> discord.Embed:
     """Every direct message from the bot is a card, with the server name in the footer."""
-    embed = card(title=title, icon=icon, description=text[:3900], color=EMBED_COLOR)
+    embed = card(title=title, icon=icon, description=text[:3900], color=EMBED_COLOR, plain=plain)
     if guild is not None:
         embed.set_footer(text=guild.name, icon_url=guild.icon.url if guild.icon else None)
     return embed
@@ -8309,7 +8313,7 @@ PANEL_TYPES = {
     "rules": {"title": "Server Rules", "icon": "page", "text": "1. Be respectful.\n2. No spam.\n3. Follow staff instructions.", "role": "optional"},
     "roles": {"title": "Role Menu", "icon": "reactionrole", "text": "Choose your roles from the menu below.", "role": "many"},
     "colors": {"title": "Color Roles", "icon": "vip", "text": "Choose one color from the menu below.", "role": "many"},
-    "apply": {"title": "Applications", "icon": "staff", "text": "Press Apply to fill in the form.", "role": "optional"},
+    "apply": {"title": "Applications", "icon": "staff", "text": "Press Apply to fill in the form.", "role": "optional", "plain": True},
     "reaction": {"title": "Reaction Roles", "icon": "reactionrole", "text": "React to get a role.", "role": None},
     "vc": {"title": "Voice Channel Panel", "icon": "bitrate", "text": "Create your own voice channel and control it with these buttons.", "role": None},
 }
@@ -8478,7 +8482,7 @@ class PanelBuilderView(OwnerView):
                      make_button("Unlock", "Enabled", "\U0001F513", custom_id="x:vc:unlock"),
                      make_button("Rename", "rename", "\U0001F4DD", custom_id="x:vc:rename"),
                      make_button("User Limit", "family", "\U0001F465", custom_id="x:vc:limit")]
-        embed = simple_card(self.title_text, body, self.info["icon"])
+        embed = simple_card(self.title_text, body, self.info["icon"], plain=bool(self.info.get("plain")))
         try:
             if self.kind == "reaction":
                 message = await channel.send(embed=embed, allowed_mentions=NO_PINGS)
@@ -8605,9 +8609,77 @@ async def colors_buttons(interaction, action, data):
 
 
 # ---------------- Applications ----------------
+def app_closed(guild_id: int) -> bool:
+    row = db.execute("SELECT closed FROM app_state WHERE guild_id=?", (guild_id,)).fetchone()
+    return bool(row and row[0])
+
+
+def app_blacklisted(guild_id: int, user_id: int) -> bool:
+    return bool(db.execute("SELECT 1 FROM app_blacklist WHERE guild_id=? AND user_id=?", (guild_id, user_id)).fetchone())
+
+
+def app_blacklist_set(guild_id: int, user_id: int, on: bool):
+    if on:
+        db.execute("INSERT OR REPLACE INTO app_blacklist VALUES (?, ?)", (guild_id, user_id))
+    else:
+        db.execute("DELETE FROM app_blacklist WHERE guild_id=? AND user_id=?", (guild_id, user_id))
+    db.commit()
+
+
+@bot.group(name="application", invoke_without_command=True)
+@commands.guild_only()
+@commands.has_permissions(manage_guild=True)
+async def cmd_application(ctx: commands.Context):
+    p = ctx.clean_prefix
+    await ctx.send(embed=simple_card("Applications", (
+        f"**Status:** {'Closed' if app_closed(ctx.guild.id) else 'Open'}\n"
+        f"`{p}application close` / `{p}application open`\n"
+        f"`{p}application blacklist @user` / `{p}application unblacklist @user`\n"
+        f"`{p}application blacklist` shows the list"), "staff", plain=True), allowed_mentions=NO_PINGS)
+
+
+@cmd_application.command(name="close")
+@commands.has_permissions(manage_guild=True)
+async def cmd_application_close(ctx: commands.Context):
+    db.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (ctx.guild.id, 1))
+    db.commit()
+    await ctx.send(embed=simple_card("Applications", "Applications are **closed**. People who press Apply will see that.", "staff", plain=True),
+                   allowed_mentions=NO_PINGS)
+
+
+@cmd_application.command(name="open")
+@commands.has_permissions(manage_guild=True)
+async def cmd_application_open(ctx: commands.Context):
+    db.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (ctx.guild.id, 0))
+    db.commit()
+    await ctx.send(embed=simple_card("Applications", "Applications are **open** again.", "staff", plain=True), allowed_mentions=NO_PINGS)
+
+
+@cmd_application.command(name="blacklist")
+@commands.has_permissions(manage_guild=True)
+async def cmd_application_blacklist(ctx: commands.Context, user: Optional[discord.User] = None):
+    if user is None:
+        rows = db.execute("SELECT user_id FROM app_blacklist WHERE guild_id=?", (ctx.guild.id,)).fetchall()
+        listing = "\n".join(f"<@{row[0]}> (`{row[0]}`)" for row in rows[:40]) or "Nobody is blacklisted."
+        return await ctx.send(embed=simple_card("Application Blacklist", listing, "staff", plain=True), allowed_mentions=NO_PINGS)
+    app_blacklist_set(ctx.guild.id, user.id, True)
+    await ctx.send(embed=simple_card("Applications", f"{user.mention} can not apply any more.", "staff", plain=True), allowed_mentions=NO_PINGS)
+
+
+@cmd_application.command(name="unblacklist")
+@commands.has_permissions(manage_guild=True)
+async def cmd_application_unblacklist(ctx: commands.Context, user: discord.User):
+    app_blacklist_set(ctx.guild.id, user.id, False)
+    await ctx.send(embed=simple_card("Applications", f"{user.mention} can apply again.", "staff", plain=True), allowed_mentions=NO_PINGS)
+
+
 @panel_handler("apply")
 async def apply_buttons(interaction, action, data):
     panel_id = interaction.message.id
+    if app_blacklisted(interaction.guild_id, interaction.user.id):
+        return await say(interaction, "You are blacklisted and can not apply.")
+    if app_closed(interaction.guild_id):
+        return await say(interaction, "Applications are closed right now.")
     if run_sql("SELECT 1 FROM panels WHERE kind='review' AND guild_id=? AND data LIKE ?", interaction.guild_id,
                f'%"applicant": {interaction.user.id}, "source": {panel_id}, "status": "Pending"%'):
         return await say(interaction, "You already have an application waiting.")
@@ -8619,8 +8691,12 @@ async def apply_buttons(interaction, action, data):
         if run_sql("SELECT 1 FROM panels WHERE kind='review' AND guild_id=? AND data LIKE ?", i.guild_id,
                    f'%"applicant": {i.user.id}, "source": {panel_id}, "status": "Pending"%'):
             return await say(i, "You already have an application waiting.")
+        if app_blacklisted(i.guild_id, i.user.id):
+            return await say(i, "You are blacklisted and can not apply.")
+        if app_closed(i.guild_id):
+            return await say(i, "Applications are closed right now.")
         await i.response.defer(ephemeral=True)
-        body, cut = answers_text(answers, 3300, "Answers")
+        body, cut = answers_text(answers, 3300, "Answers", icon=False)
         text = f"From {i.user.mention} (`{i.user.id}`)\n\n{body}"
         files = []
         if cut:  # some answers were shortened in the embed, so the complete application goes along as a file
@@ -8630,8 +8706,9 @@ async def apply_buttons(interaction, action, data):
                                   filename=f"application-{i.user.id}.txt")]
         record = {"applicant": i.user.id, "source": panel_id, "status": "Pending", "roles": data["roles"], "text": text}
         view = panel_view(make_button("Accept", "Tick", "✅", custom_id="x:review:accept", style=discord.ButtonStyle.success),
-                          make_button("Reject", "wccrossmar", "❌", custom_id="x:review:reject", style=discord.ButtonStyle.danger))
-        await post_panel(review, "review", record, simple_card("Application", text, "staff"), view, files=files)
+                          make_button("Reject", "wccrossmar", "❌", custom_id="x:review:reject", style=discord.ButtonStyle.secondary),
+                          make_button("Blacklist", "ban", "🚫", custom_id="x:review:blacklist", style=discord.ButtonStyle.danger))
+        await post_panel(review, "review", record, simple_card("Application", text, "staff", plain=True), view, files=files)
         await say(i, "Your application was sent.")
 
     async def failed(i, error):
@@ -8653,10 +8730,13 @@ async def review_buttons(interaction, action, data):
         return await say(interaction, "This application was already reviewed.")
     guild = interaction.guild
     accepted = action == "accept"
-    data["status"] = "Accepted" if accepted else "Rejected"
+    data["status"] = {"accept": "Accepted", "reject": "Rejected", "blacklist": "Blacklisted"}.get(action, "Rejected")
     update_panel(interaction.message.id, data)  # saved first, so it cannot be reviewed twice
     await interaction.response.defer()
     note = ""
+    if action == "blacklist":
+        app_blacklist_set(guild.id, data["applicant"], True)
+        note = "\nThey can not apply again until removed from the blacklist."
     member = guild.get_member(data["applicant"])
     if accepted and data["roles"]:
         role = guild.get_role(data["roles"][0])
@@ -8670,10 +8750,10 @@ async def review_buttons(interaction, action, data):
             note = f"\n{problem}"
     if member:
         try:
-            await member.send(embed=dm_embed(guild, "Application", f"Your application in **{guild.name}** was **{data['status'].lower()}**.", "staff"))
+            await member.send(embed=dm_embed(guild, "Application", f"Your application in **{guild.name}** was **{'accepted' if accepted else 'rejected'}**.", "staff", plain=True))
         except discord.HTTPException:
             note += "\nCould not DM the applicant."
-    embed = simple_card("Application", f"{data['text'][:3500]}\n\n**{data['status']}** by {interaction.user.mention}{note}", "staff")
+    embed = simple_card("Application", f"{data['text'][:3500]}\n\n**{data['status']}** by {interaction.user.mention}{note}", "staff", plain=True)
     await interaction.edit_original_response(embed=embed, view=None)
 
 
@@ -12644,6 +12724,7 @@ HELP_PAGES = {
         ("play", "[name, link or file]", "Music panel and play (voice chat only)"), ("skip", "", "Next song"), ("pause", "", "Pause"),
         ("resume", "", "Resume"), ("stop", "", "Stop and leave"), ("queue", "", "Show the queue"),
         ("nowplaying", "", "Current song"), ("volume", "<1-100>", "Set volume"),
+        ("application close", "", "Close applications (Manage Server)"), ("application blacklist", "@user", "Stop someone applying"),
         ("tts join", "", "Join your voice channel and read everyone's chat aloud"), ("tts leave", "", "Stop and leave"),
         ("soundtest", "", "Test voice (admin, {prefix} only)")]),
     "Server Setup": ("\u2699\uFE0F", [
