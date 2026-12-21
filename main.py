@@ -1122,7 +1122,9 @@ async def open_ticket(interaction: discord.Interaction, ticket_type: str, reset_
         allowed_mentions=discord.AllowedMentions(users=True, roles=True),
     )
     await interaction.followup.send(st(f"Ticket created: {channel.mention}"), ephemeral=True)
-    await server_log(guild, "ticket", "Ticket Opened", f"{channel.mention} opened by {user.mention}\nCategory: {type_name}", "ticket")
+    await server_log(guild, "ticket", "Ticket Opened",
+                     f"Channel: {channel.mention} (`{channel.id}`)\nOpened by: {user.mention} (`{user.id}`)\nType: {type_name}\n"
+                     f"Category: {channel.category.name if channel.category else 'none'}\nOpened: <t:{int(channel.created_at.timestamp())}:F>", "ticket")
 
 
 def ticket_questions(cfg: dict, type_name: str) -> list:
@@ -1344,13 +1346,30 @@ class TicketMemberView(discord.ui.View):
 STAR_FULL, STAR_EMPTY = "\u2605", "\u2606"
 
 
-def build_html_transcript(channel_name: str, guild_name: str, closer: str, opener: str, claimer: str, msgs: list) -> str:
-    """Builds a self-contained dark themed HTML transcript. msgs is a list of dicts."""
+def fmt_duration(seconds: float) -> str:
+    """2d 3h 14m 5s style time span."""
+    seconds = max(int(seconds), 0)
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, secs = divmod(rest, 60)
+    parts = [f"{days}d" if days else "", f"{hours}h" if hours or days else "", f"{minutes}m" if minutes or hours or days else "", f"{secs}s"]
+    return " ".join(x for x in parts if x)
+
+
+def utc_text(moment) -> str:
+    return f"{moment:%Y-%m-%d %H:%M:%S} UTC"
+
+
+def build_html_transcript(channel_name: str, guild_name: str, info: list, stats: list, people: list, msgs: list) -> str:
+    """Builds a self-contained dark themed HTML transcript.
+    info and stats are lists of (label, value); people is a list of (name, id, messages, bot); msgs is a list of dicts."""
     e = html_escape
     rows = []
     for m in msgs:
         body = e(m["content"]).replace("\n", "<br>") if m["content"] else ""
         extra = []
+        if m["reply"]:
+            extra.append(f'<div class="reply">{e(m["reply"])}</div>')
         for emb in m["embeds"]:
             parts = []
             if emb[0]:
@@ -1359,34 +1378,52 @@ def build_html_transcript(channel_name: str, guild_name: str, closer: str, opene
                 parts.append(e(emb[1]).replace("\n", "<br>"))
             if parts:
                 extra.append(f'<div class="embed">{"<br>".join(parts)}</div>')
-        for name, url, is_img in m["attachments"]:
-            link = f'<a href="{e(url, quote=True)}" target="_blank">{e(name)}</a>'
+        for name, url, is_img, size in m["attachments"]:
+            link = f'<a href="{e(url, quote=True)}" target="_blank">{e(name)}</a> <span class="time">({size // 1024} KB)</span>'
             if is_img:
                 link += f'<br><img src="{e(url, quote=True)}" alt="{e(name)}">'
             extra.append(f'<div class="att">{link}</div>')
+        if m["stickers"]:
+            extra.append(f'<div class="att">Stickers: {e(", ".join(m["stickers"]))}</div>')
+        if m["reactions"]:
+            extra.append('<div class="att">' + " ".join(f'<span class="react">{e(r)} {n}</span>' for r, n in m["reactions"]) + "</div>")
+        tags = ""
+        if m["bot"]:
+            tags += '<span class="bot">BOT</span>'
+        if m["pinned"]:
+            tags += '<span class="bot pin">PINNED</span>'
+        edited = f' <span class="time">(edited {e(m["edited"])})</span>' if m["edited"] else ""
         rows.append(
-            f'<div class="msg"><img class="av" src="{e(m["avatar"], quote=True)}" alt="">'
-            f'<div><span class="name">{e(m["author"])}</span>{"<span class=bot>BOT</span>" if m["bot"] else ""}'
-            f'<span class="time">{e(m["time"])}</span><div class="body">{body}</div>{"".join(extra)}</div></div>')
+            f'<div class="msg" id="m{m["id"]}"><img class="av" src="{e(m["avatar"], quote=True)}" alt="">'
+            f'<div><span class="name">{e(m["author"])}</span>{tags}'
+            f'<span class="time">{e(m["time"])} | user {m["author_id"]} | message {m["id"]}</span>{edited}'
+            f'<div class="body">{body}</div>{"".join(extra)}</div></div>')
+    info_rows = "".join(f"<div><b>{e(k)}:</b> {e(v)}</div>" for k, v in info)
+    stat_rows = "".join(f"<div><b>{e(k)}:</b> {e(v)}</div>" for k, v in stats)
+    people_rows = "".join(f"<tr><td>{e(n)}{' (bot)' if bot else ''}</td><td>{uid}</td><td>{count}</td></tr>"
+                          for n, uid, count, bot in people)
     return (
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f'<title>Transcript - {e(channel_name)}</title><style>'
         'body{margin:0;background:#313338;color:#dbdee1;font-family:Segoe UI,Helvetica,Arial,sans-serif;font-size:15px}'
         '.head{background:#2b2d31;padding:20px 28px;border-bottom:1px solid #1e1f22}'
-        '.head h1{margin:0 0 6px;font-size:20px;color:#fff}.head div{color:#949ba4;font-size:13px;margin-top:2px}'
+        '.head h1{margin:0 0 10px;font-size:20px;color:#fff}.head div{color:#b5bac1;font-size:13px;margin-top:3px}'
+        '.head b{color:#fff}.cols{display:flex;gap:40px;flex-wrap:wrap}'
+        'table{border-collapse:collapse;margin-top:6px;font-size:13px}td,th{padding:3px 14px 3px 0;text-align:left;color:#b5bac1}th{color:#fff}'
         '.wrap{padding:14px 28px;max-width:1000px}'
         '.msg{display:flex;gap:14px;padding:8px 0}.av{width:40px;height:40px;border-radius:50%;flex:none}'
         '.name{font-weight:600;color:#fff}.time{color:#949ba4;font-size:12px;margin-left:8px}'
-        '.bot{background:#5865f2;color:#fff;font-size:10px;border-radius:3px;padding:1px 4px;margin-left:6px}'
+        '.bot{background:#5865f2;color:#fff;font-size:10px;border-radius:3px;padding:1px 4px;margin-left:6px}.pin{background:#4e5058}'
         '.body{margin-top:2px;line-height:1.4;word-break:break-word}'
+        '.reply{color:#949ba4;font-size:12px;border-left:2px solid #4e5058;padding-left:8px;margin-top:3px}'
         '.embed{border-left:4px solid #5865f2;background:#2b2d31;padding:8px 12px;margin-top:6px;border-radius:4px}'
+        '.react{background:#2b2d31;border-radius:6px;padding:2px 6px;margin-right:4px}'
         '.att{margin-top:6px}.att img{max-width:400px;max-height:300px;border-radius:6px;margin-top:4px}'
         'a{color:#00a8fc}</style></head><body>'
-        f'<div class="head"><h1>#{e(channel_name)}</h1><div>Server: {e(guild_name)}</div>'
-        f'<div>Closed by: {e(closer)}</div><div>Opened by: {e(opener)}</div>'
-        f'{"<div>Claimed by: " + e(claimer) + "</div>" if claimer else ""}'
-        f'<div>Messages: {len(msgs)}</div></div><div class="wrap">{"".join(rows)}</div></body></html>')
+        f'<div class="head"><h1>#{e(channel_name)}</h1><div class="cols"><div>{info_rows}</div><div>{stat_rows}</div></div>'
+        f'<table><tr><th>Participant</th><th>User ID</th><th>Messages</th></tr>{people_rows}</table></div>'
+        f'<div class="wrap">{"".join(rows)}</div></body></html>')
 
 
 async def finish_ticket(guild: discord.Guild, channel: discord.TextChannel, closer, opener_id: int,
@@ -1394,39 +1431,71 @@ async def finish_ticket(guild: discord.Guild, channel: discord.TextChannel, clos
     """Saves the transcript, writes the log, asks the opener for a rating by DM and deletes the channel."""
     claimed_by = ticket_claimer(channel.id)
     log_channel = guild.get_channel(cfg.get("log_channel") or 0)
+    closed_at = discord.utils.utcnow()
+    opened_at = channel.created_at
+    open_for = fmt_duration((closed_at - opened_at).total_seconds())
+    closer_id = getattr(closer, "id", None)
+    category = channel.category.name if channel.category else "none"
+    summary = (f"Opened by: <@{opener_id}> (`{opener_id}`)\nClosed by: {getattr(closer, 'mention', closer)}"
+               + (f" (`{closer_id}`)" if closer_id else "")
+               + (f"\nClaimed by: <@{claimed_by}> (`{claimed_by}`)" if claimed_by else "\nClaimed by: nobody")
+               + f"\nOpened: <t:{int(opened_at.timestamp())}:F>\nClosed: <t:{int(closed_at.timestamp())}:F>\nOpen for: {open_for}"
+               + f"\nChannel: {channel.name} (`{channel.id}`)\nCategory: {category}" + (f"\nNote: {note.strip()}" if note.strip() else ""))
     if log_channel:
         try:
-            lines, msgs = [], []
+            lines, msgs, counts, first_reply = [], [], {}, None
+            attachment_total = 0
             async for m in channel.history(limit=None, oldest_first=True):
                 files = " ".join(a.url for a in m.attachments)
-                lines.append(f"[{m.created_at:%Y-%m-%d %H:%M} UTC] {m.author}: {m.clean_content} {files}")
+                embed_text = " ".join(f"[embed: {x.title or ''} {x.description or ''}]".replace("\n", " ") for x in m.embeds)
+                edited = f" (edited {utc_text(m.edited_at)})" if m.edited_at else ""
+                lines.append(f"[{utc_text(m.created_at)}] {m.author} ({m.author.id}): {m.clean_content} {embed_text} {files}{edited}".rstrip())
+                key = (m.author.id, str(m.author), m.author.bot)
+                counts[key] = counts.get(key, 0) + 1
+                attachment_total += len(m.attachments)
+                if first_reply is None and not m.author.bot and m.author.id != opener_id:
+                    first_reply = m.created_at
+                reply = ""
+                if m.reference and isinstance(m.reference.resolved, discord.Message):
+                    reply = f"Reply to {m.reference.resolved.author}: {m.reference.resolved.clean_content[:80]}"
                 msgs.append({
-                    "author": str(m.author), "bot": m.author.bot,
-                    "avatar": m.author.display_avatar.url,
-                    "time": f"{m.created_at:%Y-%m-%d %H:%M} UTC",
-                    "content": m.clean_content,
+                    "id": m.id, "author": str(m.author), "author_id": m.author.id, "bot": m.author.bot,
+                    "avatar": m.author.display_avatar.url, "time": utc_text(m.created_at),
+                    "edited": utc_text(m.edited_at) if m.edited_at else "", "content": m.clean_content, "reply": reply,
+                    "pinned": m.pinned,
                     "embeds": [(emb.title or "", emb.description or "") for emb in m.embeds],
-                    "attachments": [(a.filename, a.url, bool(a.content_type and a.content_type.startswith("image/")))
+                    "attachments": [(a.filename, a.url, bool(a.content_type and a.content_type.startswith("image/")), a.size)
                                     for a in m.attachments],
+                    "stickers": [x.name for x in m.stickers],
+                    "reactions": [(str(r.emoji), r.count) for r in m.reactions],
                 })
 
-            def resolve(uid):
-                u = guild.get_member(uid)
-                return str(u) if u else str(uid)
-            page = build_html_transcript(channel.name, guild.name, str(closer), resolve(opener_id),
-                                         resolve(claimed_by) if claimed_by else "", msgs)
-            transcript = discord.File(io.BytesIO("\n".join(lines).encode()), filename=f"{channel.name}.txt")
+            def who(uid):
+                user = guild.get_member(uid)
+                return f"{user} ({uid})" if user else f"unknown user ({uid})"
+            people = sorted(((name, uid, count, bot) for (uid, name, bot), count in counts.items()), key=lambda x: -x[2])
+            reply_text = fmt_duration((first_reply - opened_at).total_seconds()) if first_reply else "no staff reply"
+            info = [("Server", f"{guild.name} ({guild.id})"), ("Channel", f"#{channel.name} ({channel.id})"),
+                    ("Category", category), ("Opened by", who(opener_id)), ("Closed by", f"{closer} ({closer_id})" if closer_id else str(closer)),
+                    ("Claimed by", who(claimed_by) if claimed_by else "nobody")]
+            stats = [("Opened", utc_text(opened_at)), ("Closed", utc_text(closed_at)), ("Open for", open_for),
+                     ("First staff reply after", reply_text), ("Messages", str(len(msgs))), ("Attachments", str(attachment_total)),
+                     ("Participants", str(len(people)))]
+            if note.strip():
+                stats.append(("Note", note.strip()))
+            header = ["TICKET TRANSCRIPT", "=" * 40] + [f"{k}: {v}" for k, v in info + stats] + ["", "PARTICIPANTS"] \
+                + [f"{n} ({uid}){' [bot]' if bot else ''}: {c} messages" for n, uid, c, bot in people] + ["", "MESSAGES", "=" * 40]
+            page = build_html_transcript(channel.name, guild.name, info, stats, people, msgs)
+            transcript = discord.File(io.BytesIO("\n".join(header + lines).encode()), filename=f"{channel.name}.txt")
             transcript_html = discord.File(io.BytesIO(page.encode()), filename=f"{channel.name}.html")
-            claim_note = f", claimed by <@{claimed_by}>" if claimed_by else ""
-            await log_channel.send(st(f"{channel.name} closed by {closer} (opened by <@{opener_id}>{claim_note}){note}"),
+            await log_channel.send(f"Ticket closed: {channel.name}\n{summary}\nFirst staff reply after: {reply_text}\n"
+                                   f"Messages: {len(msgs)} from {len(people)} people, attachments: {attachment_total}",
                                    files=[transcript, transcript_html], allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             await channel.send(st("Could not save the transcript, so the ticket was kept. Check my log channel permissions."))
             return False
 
-    await server_log(guild, "ticket", "Ticket Closed",
-                     f"{channel.name} closed by {getattr(closer, 'mention', closer)}{note}\nOpened by <@{opener_id}>"
-                     + (f"\nClaimed by <@{claimed_by}>" if claimed_by else ""), "ticket")
+    await server_log(guild, "ticket", "Ticket Closed", summary, "ticket")
     await send_rating_request(guild, opener_id, claimed_by or 0)
     await asyncio.sleep(5)
     try:
@@ -1624,7 +1693,8 @@ class CloseTicketView(IconView):
         await interaction.channel.send(st(f"{interaction.user.mention} claimed this ticket and will help {f'<@{row[0]}>'}."),
                                        allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=row[0])]))
         await server_log(interaction.guild, "ticket", "Ticket Claimed",
-                         f"{interaction.channel.mention} claimed by {interaction.user.mention}", "claim")
+                         f"Channel: {interaction.channel.mention} (`{interaction.channel_id}`)\nClaimed by: {interaction.user.mention} (`{interaction.user.id}`)\n"
+                         f"Opened by: <@{row[0]}> (`{row[0]}`)\nOpen so far: {fmt_duration((discord.utils.utcnow() - interaction.channel.created_at).total_seconds())}", "claim")
 
     @discord.ui.button(label="Add Member", emoji="\u2795", style=discord.ButtonStyle.primary, custom_id="ticket:add")
     async def add_member(self, interaction: discord.Interaction, button: discord.ui.Button):
@@ -3232,11 +3302,11 @@ async def send_role_log(ctx: commands.Context, member: discord.Member, word: str
     channel = ctx.guild.get_channel(cfg["value"]) if cfg else None
     if not channel:
         return
-    embed = card(title=f"Member {word.title()}d", color=EMBED_COLOR, timestamp=discord.utils.utcnow())
+    embed = log_card(f"Member {word.title()}d",
+                     f"Member: {member.mention} (`{member.id}`)\nRole change: {change}\nDone by: {ctx.author.mention} (`{ctx.author.id}`)\n"
+                     f"Member roles now: {', '.join(r.mention for r in member.roles if not r.is_default()) or 'none'}\n"
+                     f"Permissions now: {perm_list(member.guild_permissions)}")
     embed.set_thumbnail(url=member.display_avatar.url)
-    embed.add_field(name="Member", value=f"{member.mention} (`{member.id}`)", inline=False)
-    embed.add_field(name="Role change", value=change, inline=False)
-    embed.add_field(name="By", value=ctx.author.mention, inline=False)
     try:
         await channel.send(embed=embed, allowed_mentions=NO_PINGS)
     except discord.HTTPException:
@@ -3449,7 +3519,7 @@ async def antinuke_log(guild: discord.Guild, text: str):
     channel = guild.get_channel(antinuke_config(guild.id).get("log") or 0)
     if channel:
         try:
-            await channel.send(embed=simple_card("Antinuke", text, "security"), allowed_mentions=NO_PINGS)
+            await channel.send(embed=log_card("Antinuke", text), allowed_mentions=NO_PINGS)
         except discord.HTTPException:
             pass
 
@@ -4790,7 +4860,8 @@ async def ticketclaim(ctx: commands.Context):
     await refresh_ticket_panel(ctx.channel, ctx.author)
     await ctx.send(st(f"{ctx.author.mention} claimed this ticket and will help <@{opener}>."),
                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=opener)]))
-    await server_log(ctx.guild, "ticket", "Ticket Claimed", f"{ctx.channel.mention} claimed by {ctx.author.mention}", "claim")
+    await server_log(ctx.guild, "ticket", "Ticket Claimed", f"Channel: {ctx.channel.mention} (`{ctx.channel.id}`)\nClaimed by: {ctx.author.mention} (`{ctx.author.id}`)\n"
+                     f"Open so far: {fmt_duration((discord.utils.utcnow() - ctx.channel.created_at).total_seconds())}", "claim")
 
 
 @bot.hybrid_command(name="ticketunclaim", description="Release this ticket so another staff member can claim it")
@@ -7377,14 +7448,103 @@ async def cmd_logs_config(ctx: commands.Context):
     await send_menu(ctx, view, view.embed())
 
 
-async def server_log(guild: discord.Guild, kind: str, title: str, text: str, icon: str):
+def log_card(title: str, text: str) -> Card:
+    """A log message: plain heading and text, no emojis."""
+    return Card(description=fit(f"## {title}\n{text}", 4000), color=EMBED_COLOR, timestamp=discord.utils.utcnow())
+
+
+async def server_log(guild: discord.Guild, kind: str, title: str, text: str, icon: str = ""):
     cfg = get_setting(guild.id, "server_logs") or {}
     channel = guild.get_channel(cfg.get(kind) or 0)
     if channel:
         try:
-            await channel.send(embed=simple_card(title, text, icon), allowed_mentions=NO_PINGS)
+            await channel.send(embed=log_card(title, text), allowed_mentions=NO_PINGS)
         except discord.HTTPException as error:
             print(f"Log failed: {error}")
+
+
+def perm_title(name: str) -> str:
+    return name.replace("_", " ").title()
+
+
+def perm_list(perms: discord.Permissions) -> str:
+    """Every permission that is on, in words. Administrator means everything."""
+    if perms.administrator:
+        return "Administrator (every permission)"
+    names = [perm_title(n) for n, v in perms if v]
+    return ", ".join(names) if names else "none"
+
+
+def perm_diff(old: discord.Permissions, new: discord.Permissions) -> str:
+    gained = [perm_title(n) for (n, v), (_, o) in zip(new, old) if v and not o]
+    lost = [perm_title(n) for (n, v), (_, o) in zip(new, old) if o and not v]
+    return (f"\nPermissions added: {', '.join(gained)}" if gained else "") + (f"\nPermissions removed: {', '.join(lost)}" if lost else "")
+
+
+def overwrite_text(ow: discord.PermissionOverwrite) -> str:
+    allow, deny = ow.pair()
+    parts = []
+    if allow.value:
+        parts.append(f"allowed {perm_list(allow)}")
+    if deny.value:
+        parts.append(f"denied {perm_list(deny)}")
+    return "; ".join(parts) or "no explicit permissions"
+
+
+def overwrites_diff(before: dict, after: dict) -> str:
+    lines = []
+    for target, ow in after.items():
+        mention = getattr(target, "mention", str(target))
+        if target not in before:
+            lines.append(f"Permission override added for {mention}: {overwrite_text(ow)}")
+        elif before[target] != ow:
+            old_allow, old_deny = before[target].pair()
+            allow, deny = ow.pair()
+            changes = []
+            for label, old, new in (("allowed", old_allow, allow), ("denied", old_deny, deny)):
+                added = [perm_title(n) for (n, v), (_, o) in zip(new, old) if v and not o]
+                removed = [perm_title(n) for (n, v), (_, o) in zip(new, old) if o and not v]
+                if added:
+                    changes.append(f"now {label}: {', '.join(added)}")
+                if removed:
+                    changes.append(f"no longer {label}: {', '.join(removed)}")
+            lines.append(f"Permission override changed for {mention}: " + ("; ".join(changes) or "reset"))
+    for target in before:
+        if target not in after:
+            lines.append(f"Permission override removed for {getattr(target, 'mention', str(target))}")
+    return "\n".join(lines)
+
+
+async def audit_entry(guild: discord.Guild, action: discord.AuditLogAction, target_id: Optional[int] = None, seconds: int = 20):
+    """The newest recent audit log entry of this kind (who did it and why), or None when I cannot see the audit log."""
+    if not guild.me or not guild.me.guild_permissions.view_audit_log:
+        return None
+    await asyncio.sleep(1.5)  # the entry is written a moment after the event
+    try:
+        async for entry in guild.audit_logs(limit=10, action=action):
+            if (discord.utils.utcnow() - entry.created_at).total_seconds() > seconds:
+                break
+            if target_id is None or getattr(entry.target, "id", None) == target_id:
+                return entry
+    except discord.HTTPException:
+        pass
+    return None
+
+
+def by_line(entry) -> str:
+    if entry is None:
+        return "\nDone by: unknown (I need View Audit Log to see who)"
+    return f"\nDone by: <@{entry.user_id}> (`{entry.user_id}`)" + (f"\nReason: {entry.reason}" if entry.reason else "")
+
+
+def channel_kind(channel) -> str:
+    return str(channel.type).replace("_", " ").title()
+
+
+def role_info(role: discord.Role) -> str:
+    return (f"{role.mention} (`{role.id}`)\nColor: {role.color}  Position: {role.position}  Hoisted: {'yes' if role.hoist else 'no'}  "
+            f"Mentionable: {'yes' if role.mentionable else 'no'}  Managed by integration: {'yes' if role.managed else 'no'}\n"
+            f"Permissions: {perm_list(role.permissions)}")
 
 
 snipes = {}  # channel_id -> (author, content, time) of the last deleted message
@@ -7394,8 +7554,13 @@ snipes = {}  # channel_id -> (author, content, time) of the last deleted message
 async def log_delete(message: discord.Message):
     if message.guild and not message.author.bot:
         snipes[message.channel.id] = (message.author, message.content, time.time())
+        files = ", ".join(a.filename for a in message.attachments)
+        entry = await audit_entry(message.guild, discord.AuditLogAction.message_delete, message.author.id, seconds=10)
+        deleter = f"<@{entry.user_id}> (`{entry.user_id}`)" if entry else "the author, or unknown"
         await server_log(message.guild, "delete", "Message Deleted",
-                         f"By {message.author.mention} in {message.channel.mention}\n{message.content[:1500] or '(no text)'}", "white_trash")
+                         f"Author: {message.author.mention} (`{message.author.id}`)\nChannel: {message.channel.mention} (`{message.channel.id}`)\n"
+                         f"Message ID: `{message.id}`\nSent: <t:{int(message.created_at.timestamp())}:F>\nDeleted by: {deleter}\n"
+                         + (f"Attachments: {files}\n" if files else "") + f"Content:\n{message.content[:1500] or '(no text)'}")
 
 
 @bot.listen("on_raw_message_delete")
@@ -7404,55 +7569,82 @@ async def log_delete_uncached(payload: discord.RawMessageDeleteEvent):
         guild = bot.get_guild(payload.guild_id)
         if guild:
             await server_log(guild, "delete", "Message Deleted",
-                             f"In <#{payload.channel_id}>\nThe message was too old for me to show its text.", "white_trash")
+                             f"Channel: <#{payload.channel_id}>\nMessage ID: `{payload.message_id}`\n"
+                             f"The message was too old for me to show its author or text.")
 
 
 @bot.listen("on_raw_bulk_message_delete")
 async def log_bulk_delete(payload: discord.RawBulkMessageDeleteEvent):
     guild = bot.get_guild(payload.guild_id) if payload.guild_id else None
     if guild:
-        await server_log(guild, "delete", "Messages Purged", f"{len(payload.message_ids)} messages deleted in <#{payload.channel_id}>", "white_trash")
+        entry = await audit_entry(guild, discord.AuditLogAction.message_bulk_delete)
+        await server_log(guild, "delete", "Messages Purged",
+                         f"{len(payload.message_ids)} messages deleted in <#{payload.channel_id}>" + by_line(entry))
 
 
 @bot.listen("on_message_edit")
 async def log_edit(before: discord.Message, after: discord.Message):
     if before.guild and not before.author.bot and before.content != after.content:
         await server_log(before.guild, "edit", "Message Edited",
-                         f"By {before.author.mention} in {before.channel.mention}\n**Before:** {before.content[:900]}\n"
-                         f"**After:** {after.content[:900]}", "rename")
+                         f"Author: {before.author.mention} (`{before.author.id}`)\nChannel: {before.channel.mention}\n"
+                         f"Message: {after.jump_url} (`{after.id}`)\nSent: <t:{int(before.created_at.timestamp())}:F>\n"
+                         f"Before:\n{before.content[:900] or '(no text)'}\nAfter:\n{after.content[:900] or '(no text)'}")
 
 
 @bot.listen("on_member_join")
 async def log_join(member: discord.Member):
     await server_log(member.guild, "join", "Member Joined",
-                     f"{member.mention} (`{member.id}`)\nAccount created <t:{int(member.created_at.timestamp())}:R>", "greet")
+                     f"Member: {member.mention} (`{member.id}`)\nName: {member}\nBot: {'yes' if member.bot else 'no'}\n"
+                     f"Account created: <t:{int(member.created_at.timestamp())}:F> (<t:{int(member.created_at.timestamp())}:R>)\n"
+                     f"Member count now: {member.guild.member_count}")
 
 
 @bot.listen("on_member_remove")
 async def log_leave(member: discord.Member):
-    await server_log(member.guild, "leave", "Member Left", f"{member.mention} (`{member.id}`)", "disabled")
+    kick = await audit_entry(member.guild, discord.AuditLogAction.kick, member.id, seconds=10)
+    roles = ", ".join(r.mention for r in member.roles if not r.is_default()) or "none"
+    stay = f"\nWas in the server for: {fmt_duration((discord.utils.utcnow() - member.joined_at).total_seconds())}" if member.joined_at else ""
+    await server_log(member.guild, "leave", "Member Kicked" if kick else "Member Left",
+                     f"Member: {member.mention} (`{member.id}`)\nName: {member}\nRoles: {roles}\n"
+                     + (f"Joined: <t:{int(member.joined_at.timestamp())}:F>" if member.joined_at else "Joined: unknown") + stay
+                     + (by_line(kick) if kick else "") + f"\nMember count now: {member.guild.member_count}")
 
 
 @bot.listen("on_member_ban")
 async def log_ban(guild: discord.Guild, user: discord.User):
-    await server_log(guild, "ban", "User Banned", f"<@{user.id}> (`{user.id}`)", "banuser")
+    entry = await audit_entry(guild, discord.AuditLogAction.ban, user.id)
+    await server_log(guild, "ban", "User Banned", f"User: <@{user.id}> (`{user.id}`)\nName: {user}" + by_line(entry))
 
 
 @bot.listen("on_member_unban")
 async def log_unban(guild: discord.Guild, user: discord.User):
-    await server_log(guild, "ban", "User Unbanned", f"<@{user.id}> (`{user.id}`)", "Enabled")
+    entry = await audit_entry(guild, discord.AuditLogAction.unban, user.id)
+    await server_log(guild, "ban", "User Unbanned", f"User: <@{user.id}> (`{user.id}`)\nName: {user}" + by_line(entry))
 
 
 @bot.listen("on_member_update")
 async def log_member_update(before: discord.Member, after: discord.Member):
+    guild = after.guild
     if before.nick != after.nick:
-        await server_log(after.guild, "nick", "Nickname Changed",
-                         f"{after.mention}\n**Before:** {before.nick or before.name}\n**After:** {after.nick or after.name}", "rename")
-    gained = [r.mention for r in after.roles if r not in before.roles]
-    lost = [r.mention for r in before.roles if r not in after.roles]
+        entry = await audit_entry(guild, discord.AuditLogAction.member_update, after.id)
+        await server_log(guild, "nick", "Nickname Changed",
+                         f"Member: {after.mention} (`{after.id}`)\nBefore: {before.nick or before.name}\nAfter: {after.nick or after.name}"
+                         + by_line(entry))
+    gained = [r for r in after.roles if r not in before.roles]
+    lost = [r for r in before.roles if r not in after.roles]
     if gained or lost:
-        text = f"{after.mention}\n" + (f"**Added:** {', '.join(gained)}\n" if gained else "") + (f"**Removed:** {', '.join(lost)}" if lost else "")
-        await server_log(after.guild, "roles", "Roles Changed", text, "reactionrole")
+        entry = await audit_entry(guild, discord.AuditLogAction.member_role_update, after.id)
+        text = f"Member: {after.mention} (`{after.id}`)\n"
+        for role in gained:
+            text += f"\nRole given: {role_info(role)}\n"
+        for role in lost:
+            text += f"\nRole removed: {role_info(role)}\n"
+        text += by_line(entry) + f"\nPermissions now (all roles together): {perm_list(after.guild_permissions)}"
+        await server_log(guild, "roles", "Member Roles Changed", text)
+    if before.timed_out_until != after.timed_out_until:
+        entry = await audit_entry(guild, discord.AuditLogAction.member_update, after.id)
+        what = f"Timed out until <t:{int(after.timed_out_until.timestamp())}:F>" if after.timed_out_until else "Timeout removed"
+        await server_log(guild, "mod", "Member Timeout", f"Member: {after.mention} (`{after.id}`)\n{what}" + by_line(entry))
 
 
 @bot.listen("on_voice_state_update")
@@ -7460,22 +7652,94 @@ async def log_voice(member: discord.Member, before: discord.VoiceState, after: d
     if before.channel == after.channel:
         return
     if before.channel and after.channel:
-        text = f"{member.mention} moved from {before.channel.mention} to {after.channel.mention}"
+        text = f"{member.mention} (`{member.id}`) moved from {before.channel.mention} to {after.channel.mention}"
     elif after.channel:
-        text = f"{member.mention} joined {after.channel.mention}"
+        text = f"{member.mention} (`{member.id}`) joined {after.channel.mention} (`{after.channel.id}`)"
     else:
-        text = f"{member.mention} left {before.channel.mention}"
-    await server_log(member.guild, "voice", "Voice Activity", text, "music")
+        text = f"{member.mention} (`{member.id}`) left {before.channel.mention} (`{before.channel.id}`)"
+    await server_log(member.guild, "voice", "Voice Activity", text)
 
 
 @bot.listen("on_guild_channel_create")
 async def log_channel_create(channel: discord.abc.GuildChannel):
-    await server_log(channel.guild, "channels", "Channel Created", f"{channel.mention} (`{channel.name}`)", "page")
+    entry = await audit_entry(channel.guild, discord.AuditLogAction.channel_create, channel.id)
+    over = "\n".join(f"{getattr(t, 'mention', t)}: {overwrite_text(o)}" for t, o in channel.overwrites.items()) or "none"
+    await server_log(channel.guild, "channels", "Channel Created",
+                     f"Channel: {channel.mention} (`{channel.id}`)\nName: {channel.name}\nType: {channel_kind(channel)}\n"
+                     f"Category: {channel.category.name if channel.category else 'none'}\nPermission overrides:\n{over}" + by_line(entry))
 
 
 @bot.listen("on_guild_channel_delete")
 async def log_channel_delete(channel: discord.abc.GuildChannel):
-    await server_log(channel.guild, "channels", "Channel Deleted", f"`#{channel.name}`", "white_trash")
+    entry = await audit_entry(channel.guild, discord.AuditLogAction.channel_delete, channel.id)
+    await server_log(channel.guild, "channels", "Channel Deleted",
+                     f"Name: #{channel.name} (`{channel.id}`)\nType: {channel_kind(channel)}\n"
+                     f"Category: {channel.category.name if channel.category else 'none'}" + by_line(entry))
+
+
+@bot.listen("on_guild_channel_update")
+async def log_channel_update(before: discord.abc.GuildChannel, after: discord.abc.GuildChannel):
+    changes = []
+    if before.name != after.name:
+        changes.append(f"Name: {before.name} -> {after.name}")
+    if before.category != after.category:
+        changes.append(f"Category: {before.category.name if before.category else 'none'} -> {after.category.name if after.category else 'none'}")
+    for attr, label in (("topic", "Topic"), ("nsfw", "Age restricted"), ("slowmode_delay", "Slowmode seconds"),
+                        ("bitrate", "Bitrate"), ("user_limit", "User limit")):
+        if hasattr(before, attr) and getattr(before, attr) != getattr(after, attr):
+            changes.append(f"{label}: {getattr(before, attr) or 'none'} -> {getattr(after, attr) or 'none'}")
+    over = overwrites_diff(before.overwrites, after.overwrites)
+    if over:
+        changes.append(over)
+    if not changes:
+        return  # only moved up or down
+    entry = await audit_entry(after.guild, discord.AuditLogAction.channel_update, after.id)
+    entry = entry or await audit_entry(after.guild, discord.AuditLogAction.overwrite_update, after.id)
+    await server_log(after.guild, "channels", "Channel Updated", f"Channel: {after.mention} (`{after.id}`)\n" + "\n".join(changes) + by_line(entry))
+
+
+@bot.listen("on_guild_role_create")
+async def log_role_create(role: discord.Role):
+    entry = await audit_entry(role.guild, discord.AuditLogAction.role_create, role.id)
+    await server_log(role.guild, "roles", "Role Created", role_info(role) + by_line(entry))
+
+
+@bot.listen("on_guild_role_delete")
+async def log_role_delete(role: discord.Role):
+    entry = await audit_entry(role.guild, discord.AuditLogAction.role_delete, role.id)
+    await server_log(role.guild, "roles", "Role Deleted",
+                     f"Name: {role.name} (`{role.id}`)\nColor: {role.color}\nPermissions it had: {perm_list(role.permissions)}" + by_line(entry))
+
+
+@bot.listen("on_guild_role_update")
+async def log_role_update(before: discord.Role, after: discord.Role):
+    changes = []
+    if before.name != after.name:
+        changes.append(f"Name: {before.name} -> {after.name}")
+    if before.color != after.color:
+        changes.append(f"Color: {before.color} -> {after.color}")
+    if before.hoist != after.hoist:
+        changes.append(f"Shown separately: {'yes' if before.hoist else 'no'} -> {'yes' if after.hoist else 'no'}")
+    if before.mentionable != after.mentionable:
+        changes.append(f"Mentionable: {'yes' if before.mentionable else 'no'} -> {'yes' if after.mentionable else 'no'}")
+    if before.permissions != after.permissions:
+        changes.append(perm_diff(before.permissions, after.permissions).strip())
+        changes.append(f"Permissions now: {perm_list(after.permissions)}")
+    if not changes:
+        return  # only moved up or down
+    entry = await audit_entry(after.guild, discord.AuditLogAction.role_update, after.id)
+    await server_log(after.guild, "roles", "Role Updated", f"Role: {after.mention} (`{after.id}`)\n" + "\n".join(changes) + by_line(entry))
+
+
+@bot.command(name="theme", help="Switch the whole bot between card and embed look (bot owner)")  # prefix only: Discord allows 100 slash commands
+async def theme_command(ctx: commands.Context, mode: Optional[str] = None):
+    if not is_bot_owner(ctx.author.id):
+        return await ctx.send(st("Only the bot owner can change the look."), ephemeral=True)
+    mode = (mode or "").lower()
+    if mode not in ("card", "embed"):
+        return await ctx.send(st(f"The bot looks like this now: {style_mode()}. Use `{ctx.clean_prefix}theme card` or `{ctx.clean_prefix}theme embed`."))
+    set_setting(0, "style_mode", {"value": mode})
+    await ctx.send(st(f"The whole bot now uses {mode}s. New messages use it, old messages stay as they are."))
 
 
 DASHBOARD_PAGES = [("Overview", "overview", "gears"), ("Setup status", "status", "page"), ("Statistics", "stats", "latency")]
@@ -8686,6 +8950,374 @@ def read_emoji_file() -> dict:
     return module.EMOJIS
 
 
+SIMPLE_EMOJI_SOURCE = r'''"""Simple flat emoji set for the bot: white icons on a dark rounded tile (green tick, red cross, amber warning).
+load() returns {name: png bytes}. The images are drawn with Pillow when the bot starts, so there is nothing to download.
+The bot uploads them as application emojis named sx_<name> and uses them for every icon."""
+import io
+import math
+
+SIZE = 128      # final emoji size
+BIG = 512       # drawn big, then shrunk, so the edges are smooth
+W = 38          # line width on the big canvas
+WHITE = (255, 255, 255, 255)
+TILE = (36, 38, 43, 255)
+TILE_EDGE = (62, 65, 72, 255)
+ACCENT = {"tick": (35, 134, 54, 255), "cross": (196, 49, 47, 255), "warning": (201, 135, 20, 255)}
+
+
+def _draw():
+    from PIL import Image, ImageDraw
+    return Image, ImageDraw
+
+
+def _arc_points(cx, cy, rx, ry, start, end, steps=40):
+    return [(cx + rx * math.cos(math.radians(a)), cy + ry * math.sin(math.radians(a)))
+            for a in [start + (end - start) * i / steps for i in range(steps + 1)]]
+
+
+def _line(d, points, width=W):
+    d.line(points, fill=WHITE, width=width, joint="curve")
+    for x, y in (points[0], points[-1]):  # round caps
+        d.ellipse((x - width / 2, y - width / 2, x + width / 2, y + width / 2), fill=WHITE)
+
+
+def _ring(d, box, width=W):
+    d.ellipse(box, outline=WHITE, width=width)
+
+
+def _dot(d, x, y, r):
+    d.ellipse((x - r, y - r, x + r, y + r), fill=WHITE)
+
+
+def _rrect(d, box, r, outline=True, width=W):
+    if outline:
+        d.rounded_rectangle(box, r, outline=WHITE, width=width)
+    else:
+        d.rounded_rectangle(box, r, fill=WHITE)
+
+
+def g_tick(d, im): _line(d, [(120, 270), (215, 365), (395, 160)], 52)
+def g_cross(d, im): _line(d, [(150, 150), (362, 362)], 52); _line(d, [(362, 150), (150, 362)], 52)
+def g_plus(d, im): _line(d, [(256, 130), (256, 382)]); _line(d, [(130, 256), (382, 256)])
+
+
+def g_warning(d, im):
+    d.polygon([(256, 100), (420, 395), (92, 395)], outline=WHITE, width=W)
+    _line(d, [(256, 195), (256, 300)], 34); _dot(d, 256, 345, 20)
+
+
+def g_page(d, im):
+    _rrect(d, (130, 90, 382, 422), 36)
+    for y in (200, 270, 340):
+        _line(d, [(190, y), (322, y)], 26)
+
+
+def g_gear(d, im):
+    for i in range(8):
+        a = math.radians(i * 45)
+        cx, cy = 256 + 150 * math.cos(a), 256 + 150 * math.sin(a)
+        pts = [(cx + dx * math.cos(a) - dy * math.sin(a), cy + dx * math.sin(a) + dy * math.cos(a))
+               for dx, dy in ((-30, -30), (30, -30), (30, 30), (-30, 30))]
+        d.polygon(pts, fill=WHITE)
+    _ring(d, (116, 116, 396, 396), 60); _ring(d, (200, 200, 312, 312), 30)
+
+
+def g_trash(d, im):
+    _line(d, [(110, 150), (402, 150)]); _line(d, [(210, 150), (210, 110), (302, 110), (302, 150)], 30)
+    d.polygon([(150, 190), (362, 190), (338, 415), (174, 415)], outline=WHITE, width=W - 6)
+    _line(d, [(226, 240), (230, 370)], 26); _line(d, [(286, 240), (282, 370)], 26)
+
+
+def g_friends(d, im):
+    _ring(d, (150, 100, 270, 220), 34); _ring(d, (270, 130, 370, 230), 30)
+    d.arc((100, 250, 320, 470), 180, 360, fill=WHITE, width=38)
+    d.arc((260, 270, 420, 430), 180, 360, fill=WHITE, width=32)
+
+
+def g_user(d, im):
+    _ring(d, (186, 100, 326, 240), 40); d.arc((120, 260, 392, 540), 180, 360, fill=WHITE, width=44)
+
+
+def g_pencil(d, im):
+    d.polygon([(120, 392), (150, 296), (350, 96), (416, 162), (216, 362)], outline=WHITE, width=34)
+    d.polygon([(120, 392), (150, 296), (216, 362)], fill=WHITE)
+
+
+def g_ribbon(d, im): d.polygon([(150, 90), (362, 90), (362, 420), (256, 330), (150, 420)], outline=WHITE, width=W)
+
+
+def g_flag(d, im):
+    _line(d, [(160, 90), (160, 430)]); d.polygon([(160, 110), (380, 110), (320, 190), (380, 270), (160, 270)], fill=WHITE)
+
+
+def g_crown(d, im):
+    d.polygon([(96, 380), (80, 160), (186, 260), (256, 120), (326, 260), (432, 160), (416, 380)], fill=WHITE)
+    d.rectangle((96, 400, 416, 430), fill=WHITE)
+
+
+def g_clock(d, im): _ring(d, (96, 96, 416, 416)); _line(d, [(256, 160), (256, 256), (330, 300)], 32)
+
+
+def g_coin(d, im): _ring(d, (96, 96, 416, 416)); _ring(d, (166, 166, 346, 346), 24); _dot(d, 256, 256, 24)
+
+
+def g_shield(d, im):
+    d.polygon([(256, 90), (400, 140), (390, 290), (256, 424), (122, 290), (112, 140)], outline=WHITE, width=W)
+    _line(d, [(190, 250), (240, 300), (330, 195)], 30)
+
+
+def g_lock(d, im):
+    _rrect(d, (126, 224, 386, 420), 30, outline=False); d.arc((170, 90, 342, 330), 180, 360, fill=WHITE, width=36)
+    _line(d, [(170, 200), (170, 235)], 36); _line(d, [(342, 200), (342, 235)], 36)
+
+
+def g_link(d, im):
+    Image, ImageDraw = _draw()
+    layer = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0)); ld = ImageDraw.Draw(layer)
+    ld.rounded_rectangle((40, 186, 300, 326), 70, outline=WHITE, width=34); ld.rounded_rectangle((212, 186, 472, 326), 70, outline=WHITE, width=34)
+    layer = layer.rotate(45, resample=Image.BICUBIC); im.alpha_composite(layer)
+
+
+def g_bug(d, im):
+    d.ellipse((166, 170, 346, 420), fill=WHITE); _ring(d, (206, 90, 306, 190), 30)
+    for y, dx in ((230, 70), (300, 80), (370, 60)):
+        _line(d, [(166, y), (166 - dx, y - 30)], 24); _line(d, [(346, y), (346 + dx, y - 30)], 24)
+
+
+def g_robot(d, im):
+    _rrect(d, (110, 160, 402, 400), 50); _dot(d, 200, 275, 28); _dot(d, 312, 275, 28)
+    _line(d, [(256, 160), (256, 100)], 26); _dot(d, 256, 90, 22); _line(d, [(210, 350), (302, 350)], 22)
+
+
+def g_dice(d, im):
+    _rrect(d, (110, 110, 402, 402), 56)
+    for x, y in ((190, 190), (322, 190), (256, 256), (190, 322), (322, 322)): _dot(d, x, y, 22)
+
+
+def g_wrench(d, im):
+    Image, ImageDraw = _draw()
+    layer = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0)); ld = ImageDraw.Draw(layer)
+    ld.rounded_rectangle((226, 190, 286, 470), 28, fill=WHITE)
+    ld.ellipse((166, 40, 346, 220), fill=WHITE); ld.rectangle((226, 30, 286, 120), fill=(0, 0, 0, 0))
+    im.alpha_composite(layer.rotate(-40, resample=Image.BICUBIC))
+
+
+def g_gem(d, im):
+    d.polygon([(150, 130), (362, 130), (430, 230), (256, 430), (82, 230)], outline=WHITE, width=W - 6)
+    _line(d, [(82, 230), (430, 230)], 26); _line(d, [(190, 130), (230, 230), (256, 430)], 22); _line(d, [(322, 130), (282, 230), (256, 430)], 22)
+
+
+def g_speaker(d, im):
+    d.polygon([(110, 200), (190, 200), (290, 120), (290, 392), (190, 312), (110, 312)], fill=WHITE)
+    d.arc((260, 180, 380, 332), -50, 50, fill=WHITE, width=30); d.arc((250, 130, 440, 382), -50, 50, fill=WHITE, width=30)
+
+
+def g_mute(d, im):
+    d.polygon([(100, 200), (180, 200), (280, 120), (280, 392), (180, 312), (100, 312)], fill=WHITE)
+    _line(d, [(340, 200), (440, 312)], 34); _line(d, [(440, 200), (340, 312)], 34)
+
+
+def g_id(d, im):
+    _rrect(d, (80, 130, 432, 382), 40); _ring(d, (130, 190, 210, 270), 24)
+    d.arc((110, 270, 230, 370), 180, 360, fill=WHITE, width=24); _line(d, [(260, 220), (390, 220)], 24); _line(d, [(260, 290), (360, 290)], 24)
+
+
+def g_note(d, im):
+    _line(d, [(210, 110), (210, 360)], 30); _line(d, [(210, 110), (390, 150), (390, 330)], 30)
+    d.ellipse((120, 310, 220, 410), fill=WHITE); d.ellipse((300, 280, 400, 380), fill=WHITE)
+
+
+def g_cloud(d, im):
+    d.ellipse((90, 230, 250, 390), fill=WHITE); d.ellipse((170, 140, 350, 320), fill=WHITE)
+    d.ellipse((290, 210, 430, 370), fill=WHITE); d.rectangle((170, 300, 360, 390), fill=WHITE)
+
+
+def g_hammer(d, im):
+    Image, ImageDraw = _draw()
+    layer = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0)); ld = ImageDraw.Draw(layer)
+    ld.rounded_rectangle((226, 150, 286, 470), 26, fill=WHITE); ld.rounded_rectangle((120, 80, 392, 180), 30, fill=WHITE)
+    im.alpha_composite(layer.rotate(-35, resample=Image.BICUBIC))
+
+
+def g_trophy(d, im):
+    d.polygon([(150, 100), (362, 100), (340, 260), (256, 320), (172, 260)], outline=WHITE, width=W - 6)
+    d.arc((80, 120, 190, 230), 90, 270, fill=WHITE, width=26); d.arc((322, 120, 432, 230), -90, 90, fill=WHITE, width=26)
+    _line(d, [(256, 320), (256, 390)], 30); _line(d, [(180, 410), (332, 410)], 36)
+
+
+def g_envelope(d, im):
+    _rrect(d, (80, 130, 432, 382), 34); _line(d, [(100, 160), (256, 285), (412, 160)], 28)
+
+
+def g_heart(d, im):
+    d.ellipse((100, 120, 270, 290), fill=WHITE); d.ellipse((242, 120, 412, 290), fill=WHITE)
+    d.polygon([(110, 240), (402, 240), (256, 420)], fill=WHITE)
+
+
+def g_sparkle(d, im):
+    d.polygon([(256, 80), (298, 214), (432, 256), (298, 298), (256, 432), (214, 298), (80, 256), (214, 214)], fill=WHITE)
+
+
+def g_star(d, im):
+    pts = []
+    for i in range(10):
+        r = 170 if i % 2 == 0 else 72; a = math.radians(-90 + i * 36)
+        pts.append((256 + r * math.cos(a), 268 + r * math.sin(a)))
+    d.polygon(pts, fill=WHITE)
+
+
+def g_boot(d, im):
+    d.polygon([(170, 90), (290, 90), (290, 270), (420, 330), (420, 410), (150, 410), (150, 230)], fill=WHITE)
+
+
+def g_bolt(d, im): d.polygon([(290, 70), (150, 280), (246, 280), (206, 440), (370, 210), (270, 210)], fill=WHITE)
+
+
+def g_globe(d, im):
+    _ring(d, (96, 96, 416, 416), 30); d.ellipse((190, 96, 322, 416), outline=WHITE, width=24)
+    _line(d, [(96, 256), (416, 256)], 24); _line(d, [(130, 170), (382, 170)], 20); _line(d, [(130, 342), (382, 342)], 20)
+
+
+def g_ticket(d, im):
+    _rrect(d, (70, 150, 442, 362), 34); d.ellipse((40, 226, 100, 286), fill=TILE); d.ellipse((412, 226, 472, 286), fill=TILE)
+    for y in (190, 240, 290, 340 - 10): _dot(d, 300, y, 9)
+
+
+def g_bell(d, im):
+    d.pieslice((130, 100, 382, 352), 180, 360, fill=WHITE); d.polygon([(130, 226), (382, 226), (420, 370), (92, 370)], fill=WHITE)
+    _dot(d, 256, 410, 36)
+
+
+def g_planet(d, im):
+    Image, ImageDraw = _draw()
+    d.ellipse((166, 166, 346, 346), fill=WHITE)
+    layer = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0)); ld = ImageDraw.Draw(layer)
+    ld.ellipse((50, 200, 462, 312), outline=TILE, width=58); ld.ellipse((50, 200, 462, 312), outline=WHITE, width=26)
+    im.alpha_composite(layer.rotate(25, resample=Image.BICUBIC))
+
+
+def g_sword(d, im):
+    d.polygon([(256, 60), (292, 100), (292, 330), (220, 330), (220, 100)], fill=WHITE)
+    _line(d, [(160, 350), (352, 350)], 34); _line(d, [(256, 350), (256, 440)], 34)
+
+
+def g_gamepad(d, im):
+    _rrect(d, (70, 160, 442, 360), 90); _line(d, [(150, 220), (150, 300)], 26); _line(d, [(110, 260), (190, 260)], 26)
+    _dot(d, 330, 290, 22); _dot(d, 385, 235, 22)
+
+
+def g_key(d, im):
+    _ring(d, (90, 150, 250, 310), 40); _line(d, [(240, 230), (430, 230)], 36); _line(d, [(360, 230), (360, 300)], 30); _line(d, [(420, 230), (420, 290)], 30)
+
+
+def g_gift(d, im):
+    _rrect(d, (100, 210, 412, 430), 20); _line(d, [(256, 210), (256, 430)], 28); _line(d, [(90, 210), (422, 210)], 36)
+    _ring(d, (150, 100, 256, 210), 26); _ring(d, (256, 100, 362, 210), 26)
+
+
+def g_chat(d, im):
+    _rrect(d, (80, 110, 432, 340), 60); d.polygon([(170, 320), (240, 320), (170, 410)], fill=WHITE)
+
+
+def g_search(d, im): _ring(d, (110, 110, 330, 330), 38); _line(d, [(300, 300), (420, 420)], 46)
+
+
+def g_info(d, im): _ring(d, (96, 96, 416, 416), 34); _line(d, [(256, 230), (256, 340)], 36); _dot(d, 256, 170, 24)
+
+
+def g_folder(d, im):
+    d.polygon([(90, 150), (210, 150), (250, 200), (422, 200), (422, 400), (90, 400)], outline=WHITE, width=W - 4)
+
+
+def g_hash(d, im):
+    _line(d, [(200, 110), (170, 402)], 36); _line(d, [(330, 110), (300, 402)], 36)
+    _line(d, [(110, 200), (420, 200)], 36); _line(d, [(100, 312), (410, 312)], 36)
+
+
+GLYPHS = {
+    "tick": g_tick, "cross": g_cross, "plus": g_plus, "warning": g_warning, "page": g_page, "gear": g_gear, "trash": g_trash,
+    "friends": g_friends, "user": g_user, "pencil": g_pencil, "ribbon": g_ribbon, "flag": g_flag, "crown": g_crown,
+    "clock": g_clock, "coin": g_coin, "shield": g_shield, "lock": g_lock, "link": g_link, "bug": g_bug, "robot": g_robot,
+    "dice": g_dice, "wrench": g_wrench, "gem": g_gem, "speaker": g_speaker, "mute": g_mute, "id": g_id, "note": g_note,
+    "cloud": g_cloud, "hammer": g_hammer, "trophy": g_trophy, "envelope": g_envelope, "heart": g_heart, "sparkle": g_sparkle,
+    "star": g_star, "boot": g_boot, "bolt": g_bolt, "globe": g_globe, "ticket": g_ticket, "bell": g_bell, "planet": g_planet,
+    "sword": g_sword, "gamepad": g_gamepad, "key": g_key, "gift": g_gift, "chat": g_chat, "search": g_search, "info": g_info,
+    "folder": g_folder, "hash": g_hash,
+}
+# names the bot already uses for icons that share a picture with another one
+ALIASES = {"heart_p": "heart", "ping": "bolt", "comet": "star", "mega": "speaker", "orbit": "planet", "disc": "note",
+           "sakura": "sparkle", "butterfly": "sparkle", "confetti": "gift", "giveaway": "gift", "cat": "star", "giftbox": "gift"}
+
+
+def make(name: str) -> bytes:
+    Image, ImageDraw = _draw()
+    tile = ACCENT.get(name, TILE)
+    im = Image.new("RGBA", (BIG, BIG), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((8, 8, BIG - 8, BIG - 8), 120, fill=tile, outline=TILE_EDGE if name not in ACCENT else tile, width=8)
+    GLYPHS[name](d, im)
+    out = io.BytesIO()
+    im.resize((SIZE, SIZE), Image.LANCZOS).save(out, "PNG", optimize=True)
+    return out.getvalue()
+
+
+def load() -> dict:
+    """{emoji name: png bytes}. Empty when Pillow is not installed."""
+    try:
+        images = {name: make(name) for name in GLYPHS}
+    except Exception as error:  # a missing Pillow must never stop the bot
+        print(f"simple_emojis: could not draw the icons: {error!r}")
+        return {}
+    for alias, target in ALIASES.items():
+        images[alias] = images[target]
+    return images
+
+
+if __name__ == "__main__":
+    import sys
+    from PIL import Image
+    pics = load()
+    names = sorted(GLYPHS)
+    cols = 8
+    sheet = Image.new("RGBA", (cols * 136, ((len(names) + cols - 1) // cols) * 136), (49, 51, 56, 255))
+    for i, n in enumerate(names):
+        sheet.alpha_composite(Image.open(io.BytesIO(pics[n])), ((i % cols) * 136 + 4, (i // cols) * 136 + 4))
+    sheet.save(sys.argv[1] if len(sys.argv) > 1 else "sheet.png")
+    print(len(pics), "icons")
+'''  # the simple flat icon set, drawn with Pillow (kept in this file on purpose)
+
+
+def simple_emoji_images() -> dict:
+    """{name: png bytes} of the simple icons. Runs in its own namespace so no names clash with the bot."""
+    space = {"__name__": "simple_emojis"}
+    exec(compile(SIMPLE_EMOJI_SOURCE, "simple_emojis", "exec"), space)
+    return space["load"]()
+
+
+async def load_simple_pack(have: dict):
+    """Uploads the missing simple icons as sx_<name> application emojis (first run) and uses them in place of
+    the older icons with the same name (every run)."""
+    try:
+        images = await asyncio.to_thread(simple_emoji_images)
+    except Exception as error:
+        return print(f"Simple emojis: {error!r}")
+    uploaded = 0
+    for name, data in images.items():
+        full = f"sx_{name}"[:32]
+        try:
+            emoji = have.get(full)
+            if emoji is None:
+                emoji = await bot.create_application_emoji(name=full, image=data)
+                have[full] = emoji
+                uploaded += 1
+                await asyncio.sleep(1)
+        except discord.HTTPException as error:
+            print(f"Simple emoji {name}: {error}")
+            continue
+        PACK[name] = str(emoji)
+    print(f"Simple emojis: {len(images)} ready, {uploaded} uploaded now")
+
+
 @bot.listen("on_ready")
 async def load_pack():
     """Finds the ic_ emojis of the bot and uploads the missing ones from emoji.py."""
@@ -8709,6 +9341,7 @@ async def load_pack():
         for alias, target in PACK_ALIASES.items():
             if target in PACK:
                 PACK[alias] = PACK[target]
+        await load_simple_pack(have)  # the new simple icons (simple_emojis.py) replace the old ones of the same name
         EMOJI_TICK = PACK.get("tick", EMOJI_TICK)
         EMOJI_CROSS = PACK.get("cross", EMOJI_CROSS)
         EMOJI_GIVEAWAY = PACK.get("giveaway", EMOJI_GIVEAWAY)
@@ -12411,9 +13044,10 @@ def _give_thumbnail(kw: dict, url: Optional[str]) -> None:
 
 
 def style_mode() -> str:
-    """The look of the whole bot, set by /style (main owner): "card" (default: cards, no color)
-    or "embed" (ordinary embeds with a color line)."""
-    return "embed"  # the whole bot uses colored embeds (the /style command was removed); the welcome message keeps its card / embed choice
+    """The look of the whole bot: "card" (default, Components V2 cards) or "embed" (ordinary embeds with a color line).
+    The main owner changes it with the theme command (!theme card / !theme embed)."""
+    saved = get_setting(0, "style_mode")
+    return saved["value"] if saved and saved.get("value") in ("card", "embed") else "card"
 
 
 def _color_embeds(kw: dict) -> None:
