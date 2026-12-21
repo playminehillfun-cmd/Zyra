@@ -8530,9 +8530,10 @@ async def cmd_color_roles(ctx: commands.Context):
     await open_builder(ctx, "colors")
 
 
-@admin_command("apply-panel", "Build an application panel")
+@admin_command("apply-panel", "Manage applications: create them, edit questions, title and message")
 async def cmd_apply_panel(ctx: commands.Context):
-    await open_builder(ctx, "apply")
+    view = AppManagerView(ctx.author.id, ctx.guild.id)
+    await send_menu(ctx, view, view.preview())
 
 
 @admin_command("reaction-roles", "Build a reaction role message")
@@ -8637,7 +8638,8 @@ async def cmd_application(ctx: commands.Context):
     await ctx.send(embed=simple_card("Applications", (
         f"**Status:** {'Closed' if app_closed(ctx.guild.id) else 'Open'}\n"
         f"`{p}application close [number]` / `{p}application open [number]`\n"
-        f"`{p}application edit <number>` changes one of the 10 applications\n"
+        f"`{p}application create <name>` adds an application, `{p}application delete <number>` removes one\n"
+        f"`{p}application edit <number>` changes one (the same menu as `{p}apply-panel`)\n"
         f"`{p}apply-setup` creates the applications channel and the staff-only review channel\n"
         f"`{p}application blacklist @user` / `{p}application unblacklist @user`\n"
         f"`{p}application blacklist` shows the list"), "staff", plain=True), allowed_mentions=NO_PINGS)
@@ -8766,52 +8768,39 @@ async def review_buttons(interaction, action, data):
     await interaction.edit_original_response(embed=embed, view=None)
 
 
-# ---------------- Ten applications in their own channel (apply-setup) ----------------
-# apply-setup makes a public channel with ONE menu holding 10 applications, and a staff-only channel where every
+# ---------------- Applications in their own channel (apply-setup, apply-panel, application create) ----------------
+# No application exists until you create one: `application create <name>` or the Create button of apply-panel.
+# apply-setup makes a public channel with ONE menu of all your applications, and a staff-only channel where every
 # finished application arrives (Accept / Reject / Blacklist) next to a control panel to close or open each one.
-APP_COMMON = ["How old are you?", "What is your timezone, and when are you usually online?"]
-APP_DEFAULTS = [
-    ("Staff", "\U0001F6E1\uFE0F", ["Why do you want to join the staff team?",
-                                  "Have you been staff before? Where, and what did you do?",
-                                  "A member keeps breaking the rules after a warning. What do you do?"]),
-    ("Moderator", "\U0001F528", ["Why do you want to be a moderator?",
-                                 "Which moderation tools or bots have you used?",
-                                 "Two members are arguing and the chat is getting heated. What do you do?"]),
-    ("Helper", "\U0001F91D", ["Why do you want to help members here?",
-                              "How would you answer a new member who is lost and asks the same question again?",
-                              "How many hours a week can you give?"]),
-    ("Event Host", "\U0001F389", ["What kind of events would you host?",
-                                  "Have you hosted events before? Tell us about one.",
-                                  "How would you keep 30 people engaged in one event?"]),
-    ("Developer", "\U0001F4BB", ["Which languages and tools do you work with?",
-                                 "Link or describe something you built.",
-                                 "What would you build or improve for this server first?"]),
-    ("Designer", "\U0001F3A8", ["Which design tools do you use?",
-                                "Share a link to your portfolio or your best work.",
-                                "What would you design for this server first?"]),
-    ("Content Creator", "\U0001F3AC", ["On which platforms do you create content?",
-                                       "Share links to your channels or best videos.",
-                                       "How would you promote this server through your content?"]),
-    ("Partnership Manager", "\U0001F4E3", ["Why do you want to manage partnerships?",
-                                           "Have you done partnerships or advertising before? Describe it.",
-                                           "How would you approach a bigger server for a partnership?"]),
-    ("Recruiter", "\U0001F4CB", ["Why do you want to recruit for us?",
-                                 "Where would you find good members and staff?",
-                                 "How do you decide if someone is a good fit?"]),
-    ("Voice Host", "\U0001F3A4", ["Why do you want to host voice chats?",
-                                  "What would you do in a voice channel to keep it fun and safe?",
-                                  "Do you have a good microphone and a stable connection?"]),
-]
+APP_MAX = 25  # one dropdown holds 25 options
+APP_TITLE = "Applications"
+APP_MESSAGE = "Choose the application you want from the menu below. Your answers go privately to the staff team."
 
 
-def default_apps() -> list:
-    return [{"name": name, "emoji": emoji, "questions": APP_COMMON + questions, "role": None, "closed": False}
-            for name, emoji, questions in APP_DEFAULTS]
+def new_app_config() -> dict:
+    return {"v": 2, "apps": [], "next_id": 1}
 
 
 def app_config(guild_id: int) -> Optional[dict]:
     cfg = get_setting(guild_id, "applications")
-    return cfg if cfg and cfg.get("apps") else None
+    if not cfg:
+        return None
+    if cfg.get("v") != 2:  # the first version came with ten ready-made applications: they are removed
+        cfg.update(v=2, apps=[], next_id=1)
+        set_setting(guild_id, "applications", cfg)
+    return cfg
+
+
+def find_app(cfg: dict, app_id: int) -> Optional[dict]:
+    return next((app for app in cfg["apps"] if app["id"] == app_id), None)
+
+
+def add_app(cfg: dict, name: str) -> dict:
+    app = {"id": cfg.get("next_id", 1), "name": name, "emoji": "\U0001F4DD", "questions": DEFAULT_QUESTIONS.splitlines(),
+           "role": None, "closed": False}
+    cfg["next_id"] = app["id"] + 1
+    cfg["apps"].append(app)
+    return app
 
 
 def app_is_closed(guild_id: int, app: dict) -> bool:
@@ -8819,19 +8808,24 @@ def app_is_closed(guild_id: int, app: dict) -> bool:
 
 
 def apps_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
-    lines = ["Choose the application you want from the menu below. Your answers go privately to the staff team.", ""]
+    lines = [cfg.get("message") or APP_MESSAGE]
     if app_closed(guild.id):
-        lines.insert(1, "**All applications are closed right now.**")
+        lines.append("**All applications are closed right now.**")
+    lines.append("")
+    if not cfg["apps"]:
+        lines.append("There are no applications yet.")
     for number, app in enumerate(cfg["apps"], 1):
-        mark = "\U0001F534" if app_is_closed(guild.id, app) else "\U0001F7E2"
-        lines.append(f"`{number:>2}` {app['emoji']} **{app['name']}** {mark}")
-    return simple_card("Applications", "\n".join(lines), "staff", plain=True)
+        mark = " _[closed]_" if app_is_closed(guild.id, app) else ""
+        lines.append(f"`{number:>2}` {app['emoji']} **{app['name']}**{mark}")
+    return simple_card(cfg.get("title") or APP_TITLE, "\n".join(lines), "staff", plain=True)
 
 
-def apps_view(guild_id: int, cfg: dict) -> discord.ui.View:
-    options = [discord.SelectOption(label=app["name"][:100], value=str(index), emoji=app.get("emoji") or None,
+def apps_view(guild_id: int, cfg: dict) -> Optional[discord.ui.View]:
+    if not cfg["apps"]:
+        return None  # a menu needs at least one option
+    options = [discord.SelectOption(label=app["name"][:100], value=str(app["id"]), emoji=app.get("emoji") or None,
                                     description="Closed" if app_is_closed(guild_id, app) else "Open - choose it to apply")
-               for index, app in enumerate(cfg["apps"][:25])]
+               for app in cfg["apps"][:APP_MAX]]
     select = discord.ui.Select(custom_id="x:apps:pick", placeholder="Choose an application", min_values=1, max_values=1,
                                options=options)
     return panel_view(select)
@@ -8841,6 +8835,8 @@ def apps_control_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
     lines = ["Close or open each application with the menu. Members see it right away in the applications channel.", ""]
     if app_closed(guild.id):
         lines.insert(1, "**All applications are closed.** Press **Open All** to open them again.")
+    if not cfg["apps"]:
+        lines.append("There are no applications yet. Create one with `application create <name>` or `apply-panel`.")
     for number, app in enumerate(cfg["apps"], 1):
         state = "Closed" if app_is_closed(guild.id, app) else "Open"
         lines.append(f"`{number:>2}` {app['emoji']} **{app['name']}**: {state}")
@@ -8848,14 +8844,16 @@ def apps_control_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
 
 
 def apps_control_view(cfg: dict) -> discord.ui.View:
-    options = [discord.SelectOption(label=f"{'Open' if app.get('closed') else 'Close'} {app['name']}"[:100], value=str(index),
-                                    emoji=app.get("emoji") or None)
-               for index, app in enumerate(cfg["apps"][:25])]
-    select = discord.ui.Select(custom_id="x:appctl:toggle", placeholder="Close or open an application", min_values=1,
-                               max_values=1, options=options)
-    return panel_view(select,
-                      make_button("Close All", "security", "\U0001F512", custom_id="x:appctl:closeall", style=discord.ButtonStyle.danger),
-                      make_button("Open All", "Tick", "✅", custom_id="x:appctl:openall", style=discord.ButtonStyle.success))
+    items = []
+    if cfg["apps"]:
+        options = [discord.SelectOption(label=f"{'Open' if app.get('closed') else 'Close'} {app['name']}"[:100],
+                                        value=str(app["id"]), emoji=app.get("emoji") or None)
+                   for app in cfg["apps"][:APP_MAX]]
+        items.append(discord.ui.Select(custom_id="x:appctl:toggle", placeholder="Close or open an application", min_values=1,
+                                       max_values=1, options=options))
+    items += [make_button("Close All", "security", "\U0001F512", custom_id="x:appctl:closeall", style=discord.ButtonStyle.danger),
+              make_button("Open All", "Tick", "✅", custom_id="x:appctl:openall", style=discord.ButtonStyle.success)]
+    return panel_view(*items)
 
 
 async def refresh_apps(guild: discord.Guild):
@@ -8878,8 +8876,8 @@ async def refresh_apps(guild: discord.Guild):
 
 async def set_one_application(ctx: commands.Context, number: int, closed: bool):
     cfg = app_config(ctx.guild.id)
-    if not cfg:
-        return await ctx.send(st(f"Run `{ctx.clean_prefix}apply-setup` first."))
+    if not cfg or not cfg["apps"]:
+        return await ctx.send(st(f"There are no applications yet. Create one with `{ctx.clean_prefix}application create <name>`."))
     if not 1 <= number <= len(cfg["apps"]):
         return await ctx.send(st(f"Choose a number from 1 to {len(cfg['apps'])}."))
     cfg["apps"][number - 1]["closed"] = closed
@@ -8889,7 +8887,7 @@ async def set_one_application(ctx: commands.Context, number: int, closed: bool):
                                      "staff", plain=True), allowed_mentions=NO_PINGS)
 
 
-@admin_command("apply-setup", "Create the applications channel (10 applications) and the staff-only review channel",
+@admin_command("apply-setup", "Create the applications channel and the staff-only review channel",
                aliases=["applications-setup", "apps-setup"])
 async def cmd_apply_setup(ctx: commands.Context):
     guild = ctx.guild
@@ -8897,7 +8895,7 @@ async def cmd_apply_setup(ctx: commands.Context):
         await ctx.defer(ephemeral=True)
     if not guild.me.guild_permissions.manage_channels:
         return await ctx.send(st("I need the Manage Channels permission."))
-    cfg = app_config(guild.id) or {"apps": default_apps()}
+    cfg = app_config(guild.id) or new_app_config()
     category = getattr(ctx.channel, "category", None)
     me_access = discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True, attach_files=True,
                                             read_message_history=True)
@@ -8936,9 +8934,8 @@ async def cmd_apply_setup(ctx: commands.Context):
     cfg["panel"] = {"channel": public.id, "message": panel.id}
     cfg["control"] = {"channel": staff.id, "message": control.id}
     set_setting(guild.id, "applications", cfg)
-    await ctx.send(st(f"Applications are ready. Menu with {len(cfg['apps'])} applications: {public.mention}. "
-                      f"Staff-only reviews and close/open control: {staff.mention}. "
-                      f"Change names, questions or the accepted role with `{ctx.clean_prefix}application edit <number>`."))
+    await ctx.send(st(f"Applications channel: {public.mention}. Staff-only reviews and close/open control: {staff.mention}. "
+                      f"Add applications with `{ctx.clean_prefix}application create <name>` or `{ctx.clean_prefix}apply-panel`."))
 
 
 @panel_handler("apps")
@@ -8946,11 +8943,10 @@ async def apps_pick(interaction, action, data):
     guild = interaction.guild
     cfg = app_config(guild.id)
     values = (interaction.data or {}).get("values") or []
-    if not cfg or not values or not values[0].isdigit() or int(values[0]) >= len(cfg["apps"]):
+    app = find_app(cfg, int(values[0])) if cfg and values and values[0].isdigit() else None
+    if not app:
         return await say(interaction, "This application is not available any more.")
-    index = int(values[0])
-    app = cfg["apps"][index]
-    source = f"{interaction.message.id}:{index}"
+    source = f"{interaction.message.id}:{app['id']}"
     pending = f'%"applicant": {interaction.user.id}, "source": "{source}", "status": "Pending"%'
     if app_blacklisted(guild.id, interaction.user.id):
         return await say(interaction, "You are blacklisted and can not apply.")
@@ -9013,9 +9009,9 @@ async def apps_control(interaction, action, data):
     await interaction.response.defer(ephemeral=True)
     if action == "toggle":
         values = (interaction.data or {}).get("values") or []
-        if not values or not values[0].isdigit() or int(values[0]) >= len(cfg["apps"]):
-            return await say(interaction, "That application does not exist.")
-        app = cfg["apps"][int(values[0])]
+        app = find_app(cfg, int(values[0])) if values and values[0].isdigit() else None
+        if not app:
+            return await say(interaction, "That application does not exist any more.")
         app["closed"] = not app.get("closed")
         set_setting(guild.id, "applications", cfg)
         note = f"**{app['name']}** is now {'closed' if app['closed'] else 'open'}."
@@ -9028,49 +9024,97 @@ async def apps_control(interaction, action, data):
     await say(interaction, note)
 
 
-class AppEditView(OwnerView):
-    """Edit one of the 10 applications: name, emoji, questions and the role that an accepted applicant gets."""
+class AppManagerView(OwnerView):
+    """apply-panel: create applications, pick one and change its name, questions and accepted role,
+    and change the title and message of the applications menu."""
 
-    def __init__(self, owner_id: int, guild_id: int, index: int):
+    def __init__(self, owner_id: int, guild_id: int, index: int = 0):
         super().__init__(owner_id, "manage_guild")
         self.guild_id, self.index = guild_id, index
-        select = discord.ui.RoleSelect(placeholder="Role given when accepted (optional)", row=0, min_values=0, max_values=1)
+        self.build()
 
-        async def role_chosen(interaction):
-            role = select.values[0] if select.values else None
-            if role:
-                problem = role_problem(interaction.guild, role, interaction.user)
-                if problem:
-                    return await say(interaction, problem)
-            self.change(role=role.id if role else None)
-            await interaction.response.edit_message(embed=self.preview())
-        select.callback = role_chosen
-        self.add_item(select)
-        self.add_button("Rename", "rename", "\U0001F4DD", self.rename, style=discord.ButtonStyle.primary, row=1)
-        self.add_button("Questions", "page", "❓", self.edit_questions, row=1)
+    def cfg(self) -> dict:
+        return app_config(self.guild_id) or new_app_config()
 
-    def current(self):
-        cfg = app_config(self.guild_id)
-        return cfg, cfg["apps"][self.index]
+    def app(self) -> Optional[dict]:
+        apps = self.cfg()["apps"]
+        return apps[self.index] if 0 <= self.index < len(apps) else None
 
     def change(self, **fields):
-        cfg, app = self.current()
-        app.update(fields)
+        cfg = self.cfg()
+        cfg["apps"][self.index].update(fields)
         set_setting(self.guild_id, "applications", cfg)
 
+    def build(self):
+        self.clear_items()
+        apps = self.cfg()["apps"]
+        self.index = max(0, min(self.index, len(apps) - 1)) if apps else -1
+        if apps:
+            pick = discord.ui.Select(placeholder="Choose an application to edit", row=0, options=[
+                discord.SelectOption(label=app["name"][:100], value=str(n), emoji=app.get("emoji") or None, default=n == self.index)
+                for n, app in enumerate(apps[:APP_MAX])])
+
+            async def picked(interaction):
+                self.index = int(pick.values[0])
+                self.build()
+                await interaction.response.edit_message(embed=self.preview(), view=self)
+            pick.callback = picked
+            self.add_item(pick)
+            role = discord.ui.RoleSelect(placeholder="Role given when accepted (optional)", row=1, min_values=0, max_values=1)
+
+            async def role_chosen(interaction):
+                chosen = role.values[0] if role.values else None
+                if chosen:
+                    problem = role_problem(interaction.guild, chosen, interaction.user)
+                    if problem:
+                        return await say(interaction, problem)
+                self.change(role=chosen.id if chosen else None)
+                await interaction.response.edit_message(embed=self.preview(), view=self)
+            role.callback = role_chosen
+            self.add_item(role)
+        self.add_button("Create", "limit", "➕", self.create, style=discord.ButtonStyle.success, row=2)
+        if apps:
+            self.add_button("Rename", "rename", "\U0001F4DD", self.rename, row=2)
+            self.add_button("Questions", "page", "❓", self.edit_questions, row=2)
+        self.add_button("Title & Message", "page", "\U0001F4C4", self.edit_panel_text, row=2)
+        if apps:
+            self.add_button("Delete", "white_trash", "\U0001F5D1", self.delete, style=discord.ButtonStyle.danger, row=2)
+
     def preview(self) -> discord.Embed:
-        _, app = self.current()
-        questions = "\n".join(f"{n}. {q if len(q) <= 90 else q[:89] + chr(0x2026)}" for n, q in enumerate(app["questions"], 1))
-        role = f"<@&{app['role']}>" if app.get("role") else "None"
-        return simple_card(f"Edit Application {self.index + 1}", f"{app['emoji']} **{app['name']}**\n**Role when accepted:** {role}\n"
-                           f"**Questions ({len(app['questions'])}/{MAX_APPLICATION_QUESTIONS}):**\n{questions}", "staff", plain=True)
+        cfg, app = self.cfg(), self.app()
+        lines = [f"**Menu title:** {cfg.get('title') or APP_TITLE}",
+                 f"**Menu message:** {(cfg.get('message') or APP_MESSAGE)[:300]}", ""]
+        if not app:
+            lines.append("There are no applications yet. Press **Create**, or use the `application create` command.")
+        else:
+            questions = "\n".join(f"{n}. {q if len(q) <= 90 else q[:89] + chr(0x2026)}" for n, q in enumerate(app["questions"], 1))
+            role = f"<@&{app['role']}>" if app.get("role") else "None"
+            lines.append(f"{app['emoji']} **{app['name']}** (number {self.index + 1} of {len(cfg['apps'])})\n"
+                         f"**Role when accepted:** {role}\n**Questions ({len(app['questions'])}/{MAX_APPLICATION_QUESTIONS}):**\n{questions}")
+        return simple_card("Application Manager", "\n".join(lines), "staff", plain=True)
 
     async def refreshed(self, interaction):
-        await interaction.response.edit_message(embed=self.preview())
+        self.build()
+        await interaction.response.edit_message(embed=self.preview(), view=self)
         await refresh_apps(interaction.guild)
 
+    async def create(self, interaction):
+        async def submit(i, v):
+            cfg = self.cfg()
+            name = v["name"]
+            if len(cfg["apps"]) >= APP_MAX:
+                return await say(i, f"You can have up to {APP_MAX} applications.")
+            if any(a["name"].lower() == name.lower() for a in cfg["apps"]):
+                return await say(i, "There is already an application with that name.")
+            add_app(cfg, name)
+            set_setting(self.guild_id, "applications", cfg)
+            self.index = len(cfg["apps"]) - 1
+            await self.refreshed(i)
+        await interaction.response.send_modal(FormModal("Create Application", [
+            ("name", "Name of the application", {"max_length": 80})], submit))
+
     async def rename(self, interaction):
-        _, app = self.current()
+        app = self.app()
 
         async def submit(i, v):
             emoji = v["emoji"]
@@ -9083,8 +9127,7 @@ class AppEditView(OwnerView):
             ("emoji", "Emoji", {"default": app["emoji"], "max_length": 60, "required": False})], submit))
 
     async def edit_questions(self, interaction):
-        _, app = self.current()
-        current = app["questions"]
+        current = self.app()["questions"]
 
         async def submit(i, v):
             questions = [q.strip() for key in "abcd" for q in v[key].splitlines() if q.strip()]
@@ -9100,16 +9143,71 @@ class AppEditView(OwnerView):
                   for n, key in enumerate("abcd")]
         await interaction.response.send_modal(FormModal(f"Questions (1-{MAX_APPLICATION_QUESTIONS})", fields, submit))
 
+    async def edit_panel_text(self, interaction):
+        cfg = self.cfg()
+
+        async def submit(i, v):
+            fresh = self.cfg()
+            fresh["title"] = v["title"] or APP_TITLE
+            fresh["message"] = format_text(v["body"], i.guild) if v["body"] else APP_MESSAGE
+            set_setting(self.guild_id, "applications", fresh)
+            await self.refreshed(i)
+        await interaction.response.send_modal(FormModal("Menu Title and Message", [
+            ("title", "Title", {"default": cfg.get("title") or APP_TITLE, "max_length": 100}),
+            ("body", "Message", {"default": cfg.get("message") or APP_MESSAGE, "long": True, "max_length": 1500})], submit))
+
+    async def delete(self, interaction):
+        app = self.app()
+        if not app:
+            return await say(interaction, "There is nothing to delete.")
+        cfg = self.cfg()
+        cfg["apps"] = [a for a in cfg["apps"] if a["id"] != app["id"]]
+        set_setting(self.guild_id, "applications", cfg)
+        await self.refreshed(interaction)
+
+
+@cmd_application.command(name="create")
+@commands.has_permissions(manage_guild=True)
+async def cmd_application_create(ctx: commands.Context, *, name: str):
+    name = name.strip()[:80]
+    cfg = app_config(ctx.guild.id) or new_app_config()
+    if not name:
+        return await ctx.send(st(f"Write a name: `{ctx.clean_prefix}application create <name>`"))
+    if len(cfg["apps"]) >= APP_MAX:
+        return await ctx.send(st(f"You can have up to {APP_MAX} applications."))
+    if any(a["name"].lower() == name.lower() for a in cfg["apps"]):
+        return await ctx.send(st("There is already an application with that name."))
+    add_app(cfg, name)
+    set_setting(ctx.guild.id, "applications", cfg)
+    await refresh_apps(ctx.guild)
+    number = len(cfg["apps"])
+    note = "" if cfg.get("panel") else f"\nRun `{ctx.clean_prefix}apply-setup` to post the applications channel."
+    await ctx.send(embed=simple_card("Applications", f"**{name}** was created as number **{number}**.\n"
+                                     f"Change its questions with `{ctx.clean_prefix}application edit {number}` or `{ctx.clean_prefix}apply-panel`.{note}",
+                                     "staff", plain=True), allowed_mentions=NO_PINGS)
+
+
+@cmd_application.command(name="delete")
+@commands.has_permissions(manage_guild=True)
+async def cmd_application_delete(ctx: commands.Context, number: int):
+    cfg = app_config(ctx.guild.id)
+    if not cfg or not 1 <= number <= len(cfg["apps"]):
+        return await ctx.send(st("There is no application with that number."))
+    gone = cfg["apps"].pop(number - 1)
+    set_setting(ctx.guild.id, "applications", cfg)
+    await refresh_apps(ctx.guild)
+    await ctx.send(embed=simple_card("Applications", f"**{gone['name']}** was deleted.", "staff", plain=True), allowed_mentions=NO_PINGS)
+
 
 @cmd_application.command(name="edit")
 @commands.has_permissions(manage_guild=True)
 async def cmd_application_edit(ctx: commands.Context, number: int):
     cfg = app_config(ctx.guild.id)
-    if not cfg:
-        return await ctx.send(st(f"Run `{ctx.clean_prefix}apply-setup` first."))
+    if not cfg or not cfg["apps"]:
+        return await ctx.send(st(f"There are no applications yet. Create one with `{ctx.clean_prefix}application create <name>`."))
     if not 1 <= number <= len(cfg["apps"]):
         return await ctx.send(st(f"Choose a number from 1 to {len(cfg['apps'])}."))
-    view = AppEditView(ctx.author.id, ctx.guild.id, number - 1)
+    view = AppManagerView(ctx.author.id, ctx.guild.id, number - 1)
     await send_menu(ctx, view, view.preview())
 
 
@@ -13093,7 +13191,7 @@ HELP_PAGES = {
         ("tag", "[name]", "Show tag"), ("tag change", "<new tag> [role] [old] [add_missing]", "Change the tag in everyone's nickname"), ("tag-delete", "<name>", "Delete tag")]),
     "Panels": ("\U0001F4CB", [
         ("role-menu", "", "Role dropdown"), ("color-roles", "", "Color roles"), ("reaction-roles", "", "Reaction roles"),
-        ("verify-panel", "", "Verification"), ("rules-panel", "", "Rules"), ("apply-panel", "", "Applications"),
+        ("verify-panel", "", "Verification"), ("rules-panel", "", "Rules"), ("apply-panel", "", "Manage applications: create, questions, title, message"),
         ("vc-panel", "", "Voice rooms")]),
     "Economy": ("\U0001FA99", [
         ("profile", "[@user]", "Profile"), ("inventory", "[@user]", "Items"), ("shop", "", "Server shop"),
@@ -14734,7 +14832,9 @@ async def messages_command(ctx: commands.Context, member: Optional[discord.Membe
 
 HELP_PAGES["Panels"][1].append(("interface", "[title]", "Voice panel with your own title (slash: /voice interface)"))
 HELP_PAGES["Panels"][1].extend([
-    ("apply-setup", "", "Create the applications channel (10 applications) and the staff-only review channel"),
+    ("apply-setup", "", "Create the applications channel and the staff-only review channel"),
+    ("application create", "<name>", "Add an application (Manage Server)"),
+    ("application delete", "<number>", "Remove an application (Manage Server)"),
     ("application edit", "<number>", "Edit one application: name, questions, role (Manage Server)"),
     ("application close", "[number]", "Close one application, or all when no number is given (Manage Server)"),
     ("application open", "[number]", "Open one application, or all when no number is given (Manage Server)"),
