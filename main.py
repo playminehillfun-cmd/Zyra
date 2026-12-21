@@ -10256,7 +10256,7 @@ STARTED_AT = int(time.time())
 @bot.hybrid_command(name="botinfo", description="Show information about this bot")
 async def botinfo(ctx: commands.Context):
     text = (f"**Servers:** {len(bot.guilds)}\n**Latency:** {round(bot.latency * 1000)} ms\n"
-            f"**Started:** <t:{STARTED_AT}:R>\n**Theme:** {THEMES[THEME]['title']}")
+            f"**Started:** <t:{STARTED_AT}:R>")
     await ctx.send(embed=game_card("Bot Info", text, "automod"))
 
 
@@ -12320,9 +12320,7 @@ HELP_MODULES = [
     ("Panels & Voice", "panels", "\U0001F4CB", "Roles, verify, rules and voice panels", ["Panels"]),
     ("Greet", "greet", "\U0001F44B", "Welcome, leave, boost and DM messages", ["Greet", "DM"]),
     ("Recruiting", "recruiting", "\U0001F91D", "Recruits, board and server tag", ["Recruiting"]),
-    ("Setup Menus", "setup", "\u2699\uFE0F", "Server setup menus", ["Setup"]),
-    ("Server Setup", "setup", "\u2699\uFE0F", "Levels, birthdays, stickies and stats", ["Server Setup"]),
-    ("Server Tools", "setup", "\u2699\uFE0F", "Server information and management", ["Server Tools"]),
+    ("Server", "setup", "\u2699\uFE0F", "Setup menus, server setup and server tools", ["Setup", "Server Setup", "Server Tools"]),
     ("Tools", "ai", "\U0001F527", "Extra tools", ["Tools"]),
     ("Owner", "owner", "\U0001F451", "Bot owner commands", ["Owner"]),
 ]
