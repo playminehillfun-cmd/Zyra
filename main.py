@@ -9320,32 +9320,21 @@ async def load_simple_pack(have: dict):
 
 @bot.listen("on_ready")
 async def load_pack():
-    """Finds the ic_ emojis of the bot and uploads the missing ones from emoji.py."""
+    """Loads only the simple sx_ icons (uploads the missing ones). The old ic_, pixel and theme emoji packs are no longer
+    uploaded, so they take no emoji slots."""
     global EMOJI_TICK, EMOJI_CROSS, EMOJI_GIVEAWAY
     async with pack_lock:
         try:
-            images = read_emoji_file()
             have = {x.name: x for x in await bot.fetch_application_emojis()}
-        except (OSError, AttributeError, SyntaxError, discord.HTTPException) as error:
+        except (AttributeError, discord.HTTPException) as error:
             return print(f"Emoji pack: {error!r}")
-        for name, data in images.items():
-            try:
-                emoji = have.get(f"ic_{name}") or await bot.create_application_emoji(
-                    name=f"ic_{name}", image=base64.b64decode(data))
-            except discord.HTTPException as error:
-                print(f"Emoji pack {name}: {error}")
-                continue
-            PACK[name] = str(emoji)
-            if name.startswith("vc_"):
-                TV_ICONS[name[3:]] = str(emoji)
+        await load_simple_pack(have)
         for alias, target in PACK_ALIASES.items():
-            if target in PACK:
+            if alias not in PACK and target in PACK:
                 PACK[alias] = PACK[target]
-        await load_simple_pack(have)  # the new simple icons (simple_emojis.py) replace the old ones of the same name
         EMOJI_TICK = PACK.get("tick", EMOJI_TICK)
         EMOJI_CROSS = PACK.get("cross", EMOJI_CROSS)
         EMOJI_GIVEAWAY = PACK.get("giveaway", EMOJI_GIVEAWAY)
-        print(f"Emoji pack: {sum(n in PACK for n in images)}/{len(images)} ready")
 
 
 def tv_panel_view() -> discord.ui.View:
@@ -12577,12 +12566,22 @@ def help_modules() -> list:
     return out
 
 
+MOD_SX = {"antinuke": "shield", "moderation": "hammer", "automations": "bolt", "autoroles": "ribbon", "fun": "dice",
+          "general": "page", "community": "friends", "economy": "coin", "tickets": "ticket", "music": "note",
+          "panels": "folder", "greet": "envelope", "recruiting": "flag", "setup": "gear", "ai": "robot", "owner": "crown"}
+
+
+def mod_mark(mod: dict) -> str:
+    """The new simple icon of a help module (empty until it is uploaded)."""
+    return PACK.get(MOD_SX.get(mod["key"], "page"), "")
+
+
 def mod_icon(mod: dict) -> str:
-    return PACK.get("mod_" + mod["key"]) or ""  # never a default emoji: nothing until the bot emoji is uploaded
+    return mod_mark(mod)  # never a default emoji: nothing until the bot emoji is uploaded
 
 
 def mod_icon_url(mod: dict, fallback: str) -> str:
-    found = re.search(r":(\d+)>", PACK.get("mod_" + mod["key"], ""))
+    found = re.search(r":(\d+)>", mod_mark(mod))
     return f"https://cdn.discordapp.com/emojis/{found.group(1)}.png?size=128" if found else fallback
 
 
@@ -12764,7 +12763,7 @@ class HelpView(discord.ui.View):
     def select_options(self) -> list:
         options = []
         for i, m in enumerate(self.mods[:25]):
-            mark = PACK.get("mod_" + m["key"])
+            mark = mod_mark(m)
             emoji = discord.PartialEmoji.from_str(mark) if mark else None
             options.append(discord.SelectOption(label=m["name"], value=str(i), description=m["line"][:100], emoji=emoji))
         return options
@@ -12775,20 +12774,25 @@ class HelpView(discord.ui.View):
         pick.callback = self.on_pick
         self.add_item(pick)
 
-        def add(label, name, callback, row=1):
-            button = discord.ui.Button(label=label, emoji=ui_icon(name), style=discord.ButtonStyle.secondary, row=row)
+        def add(label, name, callback, row=1):  # text only, no icon
+            button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, row=row)
             button.callback = callback
             self.add_item(button)
 
         add("Home", "home", self.on_home)
-        add("Commands List", "list", self.on_list)
+        add("Commands", "list", self.on_list)
         invite = help_invite_url()
-        link = discord.ui.Button(label="Invite", emoji=ui_icon("invite"), url=invite, row=1) if invite else None
-        if link:
-            self.add_item(link)
+        if invite:
+            add("Invite", "invite", self.on_invite)
         if SUPPORT_URL:
-            self.add_item(discord.ui.Button(label="Support", emoji=ui_icon("support"), url=SUPPORT_URL, row=1))
+            add("Support", "support", self.on_support)
         add("Search", "search", self.on_search)
+
+    async def on_invite(self, interaction: discord.Interaction):
+        await interaction.response.send_message(help_invite_url(), ephemeral=True)
+
+    async def on_support(self, interaction: discord.Interaction):
+        await interaction.response.send_message(SUPPORT_URL, ephemeral=True)
 
     async def private(self, interaction: discord.Interaction, panel: HelpPanelView):
         await interaction.response.send_message(embed=panel.embed(), view=panel, ephemeral=True, allowed_mentions=NO_PINGS)
@@ -13035,9 +13039,8 @@ def _invoker_art(target) -> Optional[str]:
 
 
 def _give_thumbnail(kw: dict, url: Optional[str]) -> None:
-    """Cards that have no thumbnail get the command user's avatar. Cards that set their own keep it."""
-    if not url:
-        return
+    """No automatic thumbnail any more: cards only show a thumbnail when they set one themselves."""
+    return
     for em in _flat(kw.get("embeds") or [kw.get("embed")]):
         if not (em.thumbnail and em.thumbnail.url) and not isinstance(em, BareEmbed):
             em.set_thumbnail(url=url)
