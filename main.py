@@ -51,6 +51,15 @@ except ImportError:
         import PIL
     except ImportError:
         print("Could not install Pillow, so emojis will not load. Add the line  Pillow  to requirements.txt.")
+# davey 0.2 makes discord.py 2.7.1 play in silence, so go back to 0.1.7 before discord is imported
+try:
+    from importlib.metadata import PackageNotFoundError, version as _version
+    if _version("discord.py") in ("2.7.0", "2.7.1") and not _version("davey").startswith("0.1."):
+        import subprocess
+        if subprocess.call([sys.executable, "-m", "pip", "install", "--quiet", "davey==0.1.7"]):
+            print("SILENT VOICE: add the line  davey==0.1.7  to requirements.txt and redeploy.")
+except PackageNotFoundError:
+    pass
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
@@ -9254,11 +9263,44 @@ async def load_pack():
         EMOJI_GIVEAWAY = PACK.get("giveaway", EMOJI_GIVEAWAY)
 
 
+# one icon per voice button, used by the buttons AND the panel picture so they always match
+TV_GLYPHS = {"name": "pencil", "limit": "hash", "lock": "lock", "hide": "cloud", "chat": "chat",
+             "trust": "friends", "untrust": "user", "invite": "envelope", "kick": "boot", "region": "globe",
+             "block": "hammer", "unblock": "tick", "claim": "crown", "transfer": "key", "delete": "trash",
+             "bitrate": "bolt", "mute": "mute", "unmute": "speaker", "slowmode": "clock", "clear": "sparkle",
+             "info": "info", "save": "folder", "reset": "gear", "fit": "wrench", "call": "bell"}
+
+
+def draw_tv_panel() -> bytes:
+    """The voice panel picture: every button with its icon and name, in the same order as the buttons."""
+    from PIL import Image, ImageDraw, ImageFont
+    icons = simple_emoji_images()
+    cell_w, cell_h, pad, top = 240, 96, 24, 96
+    image = Image.new("RGB", (pad * 2 + cell_w * 5, top + cell_h * 5 + pad), "#191a19")
+    draw = ImageDraw.Draw(image)
+    draw.text((image.width / 2, top / 2 + 4), "VOICE CONTROLS", font=ImageFont.load_default(size=40),
+              fill="white", anchor="mm")
+    font = ImageFont.load_default(size=26)
+    for index, (action, _, _) in enumerate(TV_BUTTONS):
+        x, y = pad + cell_w * (index % 5), top + cell_h * (index // 5)
+        draw.rounded_rectangle((x + 6, y + 6, x + cell_w - 6, y + cell_h - 6), radius=18, fill="#242624")
+        data = icons.get(TV_GLYPHS[action])
+        if data:
+            icon = Image.open(io.BytesIO(data)).convert("RGBA").resize((60, 60))
+            image.paste(icon, (x + 18, y + 18), icon)
+        draw.text((x + 92, y + cell_h / 2), action.title(), font=font, fill="white", anchor="lm")
+    out = io.BytesIO()
+    image.save(out, "PNG")
+    return out.getvalue()
+
+
 def tv_panel_view() -> discord.ui.View:
     items = []
     for index, (action, emoji_name, fallback) in enumerate(TV_BUTTONS):
         style = discord.ButtonStyle.danger if action == "delete" else discord.ButtonStyle.secondary
         items.append(make_button(None, emoji_name, fallback, custom_id=f"x:tv:{action}", style=style, row=index // 5))
+        if TV_GLYPHS[action] in PACK:
+            items[-1].emoji = discord.PartialEmoji.from_str(PACK[TV_GLYPHS[action]])
         if action in TV_ICONS:
             items[-1].emoji = discord.PartialEmoji.from_str(TV_ICONS[action])
     return panel_view(*items)
@@ -9289,6 +9331,13 @@ async def post_vc_interface(ctx: commands.Context, title: str = "Ascend Voice In
     if os.path.isfile(TV_IMAGE):
         files.append(discord.File(TV_IMAGE, filename="vc_panel.png"))
         embed.set_image(url="attachment://vc_panel.png")
+    else:  # no picture of your own: draw one that matches the buttons
+        try:
+            picture = await asyncio.to_thread(draw_tv_panel)
+            files.append(discord.File(io.BytesIO(picture), filename="vc_panel.png"))
+            embed.set_image(url="attachment://vc_panel.png")
+        except Exception as error:
+            print(f"Voice panel picture failed: {error!r}")
     thumb = next((x for x in (os.path.join(_HERE, "vc_thumb.png"), os.path.join(_HERE, "themes", "vc_thumb.png"),
                               os.path.join(os.getcwd(), "vc_thumb.png")) if os.path.isfile(x)), None)
     if thumb:  # the Ascend logo as the small picture at the top right (otherwise the bot adds your avatar)
@@ -9297,7 +9346,7 @@ async def post_vc_interface(ctx: commands.Context, title: str = "Ascend Voice In
     embed.set_footer(text="Press the buttons below to use the interface")
     message = await channel.send(embed=embed, view=tv_panel_view(), files=files, allowed_mentions=NO_PINGS)
     save_panel(message, "tv", {"creator": creator.id})
-    note = "" if os.path.isfile(TV_IMAGE) else f" (vc_panel.png was not found in {_HERE}, so the panel has no image.)"
+    note = "" if files else " (The panel picture could not be made. Check the console.)"
     note += "" if thumb else f" (vc_thumb.png was not found in {_HERE}, so there is no logo thumbnail.)"
     await ctx.send(st(f"Voice interface posted. Creator channel: {creator.mention}{note}"))
 
