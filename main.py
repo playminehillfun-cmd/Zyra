@@ -1828,8 +1828,7 @@ class CloseTicketView(IconView):
 # ---------------- Bot ----------------
 NOPREFIX_NEVER = {"emojiclean", "dmallwhitelist", "antinuke", "noprefix", "noprefixbanned", "banwhitelist", "tos", "tosset", "ratingset", "ratinget", "tos-panel", "tospanel"}  # these always need the prefix
 # words like "play" or "stop" are common in chat, so without a prefix they need the author to be in voice
-NOPREFIX_VOICE = {"play", "skip", "pause", "resume", "stop", "leave", "volume", "queue", "nowplaying", "np",
-                  "panel", "music-panel"}
+NOPREFIX_VOICE = {"play", "skip", "pause", "resume", "stop", "leave", "volume", "queue", "nowplaying", "np"}
 
 
 def noprefix_allowed(message: discord.Message) -> bool:
@@ -1882,7 +1881,7 @@ SLASH_GROUPS = {
     "info": ("Server and member information", "si mc userinfo avatar servericon roleinfo invites invited"),
     "tool": ("Handy tools", "afk calc timestamp firstmessage channelinfo botinfo noprefix noprefixbanned "
                             "feedback report suggest recruit"),
-    "music": ("Music controls (use /play to add songs)", "skip pause resume stop volume queue nowplaying panel"),
+    "music": ("Music controls (use /play to add songs)", "skip pause resume stop volume queue nowplaying"),
     "tickets": ("Ticket commands", "ticketsetup ticketadd ticketremove ticketblacklist ticketunblacklist "
                                    "ticketblacklisted ticketclaim ticketunclaim tosset tos ratingset"),
     "panels": ("Role, verify, rules, application and voice panels",
@@ -4943,7 +4942,7 @@ def _has_claim_button(components) -> bool:
     return False
 
 
-async def refresh_ticket_panel(channel: discord.TextChannel, claimer: Optional[discord.abc.User]):
+async def refresh_ticket_claim(channel: discord.TextChannel, claimer: Optional[discord.abc.User]):
     """Updates the Claim button and the thumbnail of the ticket's first bot message after a command changed the claim."""
     try:
         async for message in channel.history(limit=15, oldest_first=True):
@@ -4967,7 +4966,7 @@ async def ticketclaim(ctx: commands.Context):
     if current:
         return await ctx.send(st(f"This ticket is already claimed by <@{current}>."), ephemeral=True, allowed_mentions=NO_PINGS)
     run_sql("INSERT OR REPLACE INTO ticket_claims VALUES (?, ?)", ctx.channel.id, ctx.author.id)
-    await refresh_ticket_panel(ctx.channel, ctx.author)
+    await refresh_ticket_claim(ctx.channel, ctx.author)
     await ctx.send(st(f"{ctx.author.mention} claimed this ticket and will help <@{opener}>."),
                    allowed_mentions=discord.AllowedMentions(users=[discord.Object(id=opener)]))
     await server_log(ctx.guild, "ticket", "Ticket Claimed", f"Channel: {ctx.channel.mention} (`{ctx.channel.id}`)\nClaimed by: {ctx.author.mention} (`{ctx.author.id}`)\n"
@@ -4986,7 +4985,7 @@ async def ticketunclaim(ctx: commands.Context):
     if current != ctx.author.id and not ctx.author.guild_permissions.manage_channels:
         return await ctx.send(st(f"Only <@{current}> or a channel manager can release this ticket."), ephemeral=True, allowed_mentions=NO_PINGS)
     run_sql("DELETE FROM ticket_claims WHERE channel_id=?", ctx.channel.id)
-    await refresh_ticket_panel(ctx.channel, None)
+    await refresh_ticket_claim(ctx.channel, None)
     await ctx.send(st(f"{ctx.author.mention} released this ticket."), allowed_mentions=NO_PINGS)
 
 
@@ -6929,6 +6928,15 @@ def voice_problem(guild: discord.Guild, member: discord.Member) -> Optional[str]
     return None
 
 
+def vc_chat_problem(channel, member: discord.Member) -> Optional[str]:
+    """Music commands work only in the chat of the voice channel the person is in."""
+    if not member.voice or not member.voice.channel:
+        return "Join a voice channel first, then type the command in that voice channel's chat."
+    if channel.id != member.voice.channel.id:
+        return f"Use music commands in the chat of your voice channel: {member.voice.channel.mention}"
+    return None
+
+
 def play_problem(guild: discord.Guild, member: discord.Member) -> Optional[str]:
     if not member.voice or not member.voice.channel:
         return "You need to join a voice channel first."
@@ -7031,8 +7039,9 @@ class MusicView(IconView):
         data, voice = music_data(guild.id), guild.voice_client
         if action == "refresh":
             return await interaction.response.edit_message(embed=music_embed(guild))
-        if not user.voice or not user.voice.channel:
-            return await say(interaction, "Join a voice channel first.")
+        problem = vc_chat_problem(interaction.channel, user)
+        if problem:
+            return await say(interaction, problem)
         if voice and voice.channel != user.voice.channel:
             return await say(interaction, "Join my voice channel to control the music.")
         await interaction.response.defer()
@@ -7067,10 +7076,17 @@ VOICE_FAILED = ("I could not join your voice channel. Check my permissions, requ
 @commands.guild_only()
 @app_commands.guild_only()
 @app_commands.describe(query="Song name, or a YouTube / SoundCloud link")
-async def cmd_play(ctx: commands.Context, *, query: Optional[str] = None):
-    if not query:
-        return await ctx.send(st("Use play followed by a song name or link."), ephemeral=True)
-    problem = "I need yt-dlp. Add it to requirements.txt and restart." if yt_dlp is None else play_problem(ctx.guild, ctx.author)
+async def cmd_play(ctx: commands.Context, file: Optional[discord.Attachment] = None, *, query: Optional[str] = None):
+    problem = vc_chat_problem(ctx.channel, ctx.author)
+    if problem:
+        return await ctx.send(st(problem), ephemeral=True)
+    if not query and not file:  # only the panel
+        return await ctx.send(embed=music_embed(ctx.guild), view=MusicView(), allowed_mentions=NO_PINGS)
+    if file and (not file.filename.lower().endswith(AUDIO_TYPES) or file.size > 25 * 1024 * 1024):
+        return await ctx.send(st("Attach an audio file (mp3, wav, ogg, m4a, flac, opus) up to 25 MB."), ephemeral=True)
+    problem = play_problem(ctx.guild, ctx.author)
+    if not file and yt_dlp is None:
+        problem = "I need yt-dlp. Add it to requirements.txt and restart."
     if problem:
         return await ctx.send(st(problem), ephemeral=True)
     data = music_data(ctx.guild.id)
@@ -7079,7 +7095,8 @@ async def cmd_play(ctx: commands.Context, *, query: Optional[str] = None):
     data["searching"] += 1  # counted before any await, so spam cannot start many searches
     try:
         await ctx.defer()
-        songs = await find_songs(query)
+        songs = [{"title": file.filename[:80], "url": file.url, "online": False, "query": None,
+                  "length": None}] if file else await find_songs(query)
     except MusicError as error:
         return await ctx.send(st(str(error)), ephemeral=True)
     except Exception as error:
@@ -7109,12 +7126,12 @@ async def cmd_play(ctx: commands.Context, *, query: Optional[str] = None):
         text = f"Added **{len(songs)} songs** to the queue."
     else:
         text = f"Added **{song_line(songs[0])}** to the queue (number {len(data['queue'])})."
-    await ctx.send(st(text), allowed_mentions=NO_PINGS)
     play_next(ctx.guild)
+    await ctx.send(content=st(text), embed=music_embed(ctx.guild), view=MusicView(), allowed_mentions=NO_PINGS)
 
 
 async def music_command(ctx: commands.Context, action: str):
-    problem = voice_problem(ctx.guild, ctx.author)
+    problem = vc_chat_problem(ctx.channel, ctx.author) or voice_problem(ctx.guild, ctx.author)
     if problem:
         return await ctx.send(st(problem), ephemeral=True)
     data = music_data(ctx.guild.id)
@@ -7155,7 +7172,7 @@ async def cmd_stop(ctx: commands.Context):
 @commands.guild_only()
 @app_commands.guild_only()
 async def cmd_volume(ctx: commands.Context, level: int):
-    problem = voice_problem(ctx.guild, ctx.author)
+    problem = vc_chat_problem(ctx.channel, ctx.author) or voice_problem(ctx.guild, ctx.author)
     if not problem and not 1 <= level <= 100:
         problem = "Choose a volume from 1 to 100."
     if problem:
@@ -7167,6 +7184,9 @@ async def cmd_volume(ctx: commands.Context, level: int):
 @commands.guild_only()
 @app_commands.guild_only()
 async def cmd_queue(ctx: commands.Context):
+    problem = vc_chat_problem(ctx.channel, ctx.author)
+    if problem:
+        return await ctx.send(st(problem), ephemeral=True)
     await ctx.send(embed=music_embed(ctx.guild), allowed_mentions=NO_PINGS)
 
 
@@ -7174,31 +7194,13 @@ async def cmd_queue(ctx: commands.Context):
 @commands.guild_only()
 @app_commands.guild_only()
 async def cmd_nowplaying(ctx: commands.Context):
+    problem = vc_chat_problem(ctx.channel, ctx.author)
+    if problem:
+        return await ctx.send(st(problem), ephemeral=True)
     song = music_data(ctx.guild.id)["now"]
     if not song or not ctx.guild.voice_client:
         return await ctx.send(st("Nothing is playing."), ephemeral=True)
     await ctx.send(embed=now_playing_embed(song), allowed_mentions=NO_PINGS)
-
-
-@bot.hybrid_command(name="panel", description="Music buttons. Attach an audio file to add it", aliases=["music-panel"])
-@commands.guild_only()
-@app_commands.guild_only()
-async def cmd_music_panel(ctx: commands.Context, file: Optional[discord.Attachment] = None):
-    if file:
-        voice = ctx.guild.voice_client
-        if not ctx.author.voice or (voice and voice.channel != ctx.author.voice.channel):
-            return await ctx.send(st("Join my voice channel (or any voice channel if I am not in one) first."), ephemeral=True)
-        if not file.filename.lower().endswith(AUDIO_TYPES) or file.size > 25 * 1024 * 1024:
-            return await ctx.send(st("Attach an audio file (mp3, wav, ogg, m4a, flac, opus) up to 25 MB."), ephemeral=True)
-        data = music_data(ctx.guild.id)
-        if len(data["queue"]) >= MAX_QUEUE:
-            return await ctx.send(st("The queue is full."), ephemeral=True)
-        data["queue"].append({"title": file.filename[:80], "url": file.url, "online": False, "query": None,
-                              "length": None, "by": ctx.author.id})
-        data["channel"] = ctx.channel
-        if voice:
-            play_next(ctx.guild)
-    await ctx.send(embed=music_embed(ctx.guild), view=MusicView(), allowed_mentions=NO_PINGS)
 
 
 # ---------------- Settings, logs and dashboard ----------------
@@ -12244,10 +12246,10 @@ HELP_PAGES = {
         ("afk", "[reason]", "Set away status"), ("calc", "<sum>", "Calculator"), ("timestamp", "<10m|2h|3d>", "Discord time"),
         ("firstmessage", "", "First message here"), ("channelinfo", "[#channel]", "Channel details"), ("botinfo", "", "Bot details")]),
     "Music": ("\U0001F3AE", [
-        ("play", "<name or link>", "Play a song"), ("skip", "", "Next song"), ("pause", "", "Pause"),
+        ("play", "[name, link or file]", "Music panel and play (voice chat only)"), ("skip", "", "Next song"), ("pause", "", "Pause"),
         ("resume", "", "Resume"), ("stop", "", "Stop and leave"), ("queue", "", "Show the queue"),
         ("nowplaying", "", "Current song"), ("volume", "<1-100>", "Set volume"),
-        ("panel", "[audio file]", "Buttons and file upload"), ("soundtest", "", "Test voice (admin, {prefix} only)")]),
+        ("soundtest", "", "Test voice (admin, {prefix} only)")]),
     "Server Setup": ("\u2699\uFE0F", [
         ("setup", "", "One menu for all setup panels"), ("level", "[@user]", "Your rank"), ("level top", "", "XP leaders"),
         ("level panel", "", "Level setup menu (admin)"), ("level reset", "<@user>", "Reset XP (admin)"),
