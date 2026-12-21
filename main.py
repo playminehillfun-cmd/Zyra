@@ -1955,7 +1955,7 @@ class CloseTicketView(IconView):
 
 
 # ---------------- Bot ----------------
-NOPREFIX_NEVER = {"emojiclean", "dmallwhitelist", "antinuke", "noprefix", "noprefixbanned", "banwhitelist", "tos", "tosset", "ratingset", "ratinget", "tos-panel", "tospanel"}  # these always need the prefix
+NOPREFIX_NEVER = {"emojiclean", "dmall", "small", "dmallwhitelist", "antinuke", "noprefix", "noprefixbanned", "banwhitelist", "tos", "tosset", "ratingset", "ratinget", "tos-panel", "tospanel"}  # these always need the prefix
 # words like "play" or "stop" are common in chat, so without a prefix they need the author to be in voice
 NOPREFIX_VOICE = {"play", "skip", "pause", "resume", "stop", "leave", "volume", "queue", "nowplaying", "np"}
 
@@ -5291,15 +5291,20 @@ async def howgay(ctx: commands.Context, member: Optional[discord.User] = None):
     await ctx.send(embed=embed, allowed_mentions=NO_PINGS)
 
 
-def dmall_allowed(guild_id: int, user_id: int) -> bool:
-    """Main owners always, everyone else only when they are on this server's dmall whitelist."""
-    return user_id in MAIN_OWNER_IDS or bool(run_sql("SELECT 1 FROM dmall_whitelist WHERE guild_id=? AND user_id=?", guild_id, user_id))
+def dmall_allowed(guild: Optional[discord.Guild], user_id: int) -> bool:
+    """The server owner, the main owner of the bot, and the users on this server's dmall whitelist."""
+    if not guild:
+        return False
+    return user_id == guild.owner_id or user_id in MAIN_OWNER_IDS or bool(
+        run_sql("SELECT 1 FROM dmall_whitelist WHERE guild_id=? AND user_id=?", guild.id, user_id))
 
 
 async def dmall_whitelist_denied(ctx: commands.Context) -> bool:
-    if ctx.author.id in MAIN_OWNER_IDS:
+    """Only the server owner and the main owner manage the whitelist. Everyone else gets no hint it exists."""
+    if ctx.author.id in MAIN_OWNER_IDS or (ctx.guild and ctx.author.id == ctx.guild.owner_id):
         return False
-    await ctx.send(st("Only the main bot owners can manage the dmall whitelist."), ephemeral=True)
+    if ctx.interaction:  # a slash command must be answered
+        await ctx.send(st("You do not have permission to use this command."), ephemeral=True)
     return True
 
 
@@ -5322,7 +5327,7 @@ async def dmallwhitelist_group(ctx: commands.Context):
 async def dmallwhitelist_add(ctx: commands.Context, user: discord.User):
     if await dmall_whitelist_denied(ctx):
         return
-    if dmall_allowed(ctx.guild.id, user.id):
+    if dmall_allowed(ctx.guild, user.id):
         return await ctx.send(st("That user can already use dmall."), ephemeral=True)
     if run_sql("SELECT COUNT(*) FROM dmall_whitelist WHERE guild_id=?", ctx.guild.id)[0][0] >= 50:
         return await ctx.send(st("The dmall whitelist is full (50 users)."), ephemeral=True)
@@ -5342,19 +5347,17 @@ async def dmallwhitelist_remove(ctx: commands.Context, user: discord.User):
     await ctx.send(st(f"{user.mention} was removed from the dmall whitelist."), ephemeral=True, allowed_mentions=NO_PINGS)
 
 
-@bot.hybrid_command(name="dmall", aliases=["small"], description="Send a DM to every non-bot member in this server")
-@app_commands.describe(msg="The message to send to server members")
-async def dmall(ctx: commands.Context, *, msg: str):
-    if not dmall_allowed(ctx.guild.id if ctx.guild else 0, ctx.author.id):
-        return await ctx.send(st("Only the main bot owners and users on the dmall whitelist can use this command."), ephemeral=True)
-    if ctx.guild is None:
-        return await ctx.send(st("Use this command inside a server."), ephemeral=True)
+@bot.command(name="dmall", aliases=["small"], hidden=True)  # prefix only: not in help and not a slash command
+@commands.guild_only()
+async def dmall(ctx: commands.Context, *, msg: str = ""):
+    if not dmall_allowed(ctx.guild, ctx.author.id):
+        return  # stays silent, so nobody learns the command exists
     msg = msg.strip()
     if not msg:
-        return await ctx.send(st("Please provide a message to send."), ephemeral=True)
+        return await ctx.send(st("Please provide a message to send."), delete_after=15)
 
-    await ctx.send(st("Starting the DM send as an embed card. Members with closed DMs will be skipped. "
-                      "You can use {user}, {username} and {server} in the message."), ephemeral=True)
+    await ctx.send(st("Starting the DM send. Members with closed DMs will be skipped. "
+                      "You can use {user}, {username} and {server} in the message."), delete_after=30)
     sent = failed = 0
     for member in ctx.guild.members:
         if member.bot:
@@ -5366,7 +5369,7 @@ async def dmall(ctx: commands.Context, *, msg: str):
         except (discord.Forbidden, discord.HTTPException):
             failed += 1
         await asyncio.sleep(1)
-    await ctx.send(st(f"DM send finished. Sent: {sent} | Could not send: {failed}."), ephemeral=True)
+    await ctx.send(st(f"DM send finished. Sent: {sent} | Could not send: {failed}."))
 
 
 
@@ -8633,14 +8636,18 @@ async def cmd_application(ctx: commands.Context):
     p = ctx.clean_prefix
     await ctx.send(embed=simple_card("Applications", (
         f"**Status:** {'Closed' if app_closed(ctx.guild.id) else 'Open'}\n"
-        f"`{p}application close` / `{p}application open`\n"
+        f"`{p}application close [number]` / `{p}application open [number]`\n"
+        f"`{p}application edit <number>` changes one of the 10 applications\n"
+        f"`{p}apply-setup` creates the applications channel and the staff-only review channel\n"
         f"`{p}application blacklist @user` / `{p}application unblacklist @user`\n"
         f"`{p}application blacklist` shows the list"), "staff", plain=True), allowed_mentions=NO_PINGS)
 
 
 @cmd_application.command(name="close")
 @commands.has_permissions(manage_guild=True)
-async def cmd_application_close(ctx: commands.Context):
+async def cmd_application_close(ctx: commands.Context, number: Optional[int] = None):
+    if number is not None:
+        return await set_one_application(ctx, number, True)
     db.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (ctx.guild.id, 1))
     db.commit()
     await ctx.send(embed=simple_card("Applications", "Applications are **closed**. People who press Apply will see that.", "staff", plain=True),
@@ -8649,7 +8656,9 @@ async def cmd_application_close(ctx: commands.Context):
 
 @cmd_application.command(name="open")
 @commands.has_permissions(manage_guild=True)
-async def cmd_application_open(ctx: commands.Context):
+async def cmd_application_open(ctx: commands.Context, number: Optional[int] = None):
+    if number is not None:
+        return await set_one_application(ctx, number, False)
     db.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (ctx.guild.id, 0))
     db.commit()
     await ctx.send(embed=simple_card("Applications", "Applications are **open** again.", "staff", plain=True), allowed_mentions=NO_PINGS)
@@ -8750,11 +8759,358 @@ async def review_buttons(interaction, action, data):
             note = f"\n{problem}"
     if member:
         try:
-            await member.send(embed=dm_embed(guild, "Application", f"Your application in **{guild.name}** was **{'accepted' if accepted else 'rejected'}**.", "staff", plain=True))
+            await member.send(embed=dm_embed(guild, "Application", (f"Your **{data['app']}** application" if data.get("app") else "Your application") + f" in **{guild.name}** was **{'accepted' if accepted else 'rejected'}**.", "staff", plain=True))
         except discord.HTTPException:
             note += "\nCould not DM the applicant."
     embed = simple_card("Application", f"{data['text'][:3500]}\n\n**{data['status']}** by {interaction.user.mention}{note}", "staff", plain=True)
     await interaction.edit_original_response(embed=embed, view=None)
+
+
+# ---------------- Ten applications in their own channel (apply-setup) ----------------
+# apply-setup makes a public channel with ONE menu holding 10 applications, and a staff-only channel where every
+# finished application arrives (Accept / Reject / Blacklist) next to a control panel to close or open each one.
+APP_COMMON = ["How old are you?", "What is your timezone, and when are you usually online?"]
+APP_DEFAULTS = [
+    ("Staff", "\U0001F6E1\uFE0F", ["Why do you want to join the staff team?",
+                                  "Have you been staff before? Where, and what did you do?",
+                                  "A member keeps breaking the rules after a warning. What do you do?"]),
+    ("Moderator", "\U0001F528", ["Why do you want to be a moderator?",
+                                 "Which moderation tools or bots have you used?",
+                                 "Two members are arguing and the chat is getting heated. What do you do?"]),
+    ("Helper", "\U0001F91D", ["Why do you want to help members here?",
+                              "How would you answer a new member who is lost and asks the same question again?",
+                              "How many hours a week can you give?"]),
+    ("Event Host", "\U0001F389", ["What kind of events would you host?",
+                                  "Have you hosted events before? Tell us about one.",
+                                  "How would you keep 30 people engaged in one event?"]),
+    ("Developer", "\U0001F4BB", ["Which languages and tools do you work with?",
+                                 "Link or describe something you built.",
+                                 "What would you build or improve for this server first?"]),
+    ("Designer", "\U0001F3A8", ["Which design tools do you use?",
+                                "Share a link to your portfolio or your best work.",
+                                "What would you design for this server first?"]),
+    ("Content Creator", "\U0001F3AC", ["On which platforms do you create content?",
+                                       "Share links to your channels or best videos.",
+                                       "How would you promote this server through your content?"]),
+    ("Partnership Manager", "\U0001F4E3", ["Why do you want to manage partnerships?",
+                                           "Have you done partnerships or advertising before? Describe it.",
+                                           "How would you approach a bigger server for a partnership?"]),
+    ("Recruiter", "\U0001F4CB", ["Why do you want to recruit for us?",
+                                 "Where would you find good members and staff?",
+                                 "How do you decide if someone is a good fit?"]),
+    ("Voice Host", "\U0001F3A4", ["Why do you want to host voice chats?",
+                                  "What would you do in a voice channel to keep it fun and safe?",
+                                  "Do you have a good microphone and a stable connection?"]),
+]
+
+
+def default_apps() -> list:
+    return [{"name": name, "emoji": emoji, "questions": APP_COMMON + questions, "role": None, "closed": False}
+            for name, emoji, questions in APP_DEFAULTS]
+
+
+def app_config(guild_id: int) -> Optional[dict]:
+    cfg = get_setting(guild_id, "applications")
+    return cfg if cfg and cfg.get("apps") else None
+
+
+def app_is_closed(guild_id: int, app: dict) -> bool:
+    return bool(app.get("closed")) or app_closed(guild_id)
+
+
+def apps_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
+    lines = ["Choose the application you want from the menu below. Your answers go privately to the staff team.", ""]
+    if app_closed(guild.id):
+        lines.insert(1, "**All applications are closed right now.**")
+    for number, app in enumerate(cfg["apps"], 1):
+        mark = "\U0001F534" if app_is_closed(guild.id, app) else "\U0001F7E2"
+        lines.append(f"`{number:>2}` {app['emoji']} **{app['name']}** {mark}")
+    return simple_card("Applications", "\n".join(lines), "staff", plain=True)
+
+
+def apps_view(guild_id: int, cfg: dict) -> discord.ui.View:
+    options = [discord.SelectOption(label=app["name"][:100], value=str(index), emoji=app.get("emoji") or None,
+                                    description="Closed" if app_is_closed(guild_id, app) else "Open - choose it to apply")
+               for index, app in enumerate(cfg["apps"][:25])]
+    select = discord.ui.Select(custom_id="x:apps:pick", placeholder="Choose an application", min_values=1, max_values=1,
+                               options=options)
+    return panel_view(select)
+
+
+def apps_control_embed(guild: discord.Guild, cfg: dict) -> discord.Embed:
+    lines = ["Close or open each application with the menu. Members see it right away in the applications channel.", ""]
+    if app_closed(guild.id):
+        lines.insert(1, "**All applications are closed.** Press **Open All** to open them again.")
+    for number, app in enumerate(cfg["apps"], 1):
+        state = "Closed" if app_is_closed(guild.id, app) else "Open"
+        lines.append(f"`{number:>2}` {app['emoji']} **{app['name']}**: {state}")
+    return simple_card("Application Control", "\n".join(lines), "staff", plain=True)
+
+
+def apps_control_view(cfg: dict) -> discord.ui.View:
+    options = [discord.SelectOption(label=f"{'Open' if app.get('closed') else 'Close'} {app['name']}"[:100], value=str(index),
+                                    emoji=app.get("emoji") or None)
+               for index, app in enumerate(cfg["apps"][:25])]
+    select = discord.ui.Select(custom_id="x:appctl:toggle", placeholder="Close or open an application", min_values=1,
+                               max_values=1, options=options)
+    return panel_view(select,
+                      make_button("Close All", "security", "\U0001F512", custom_id="x:appctl:closeall", style=discord.ButtonStyle.danger),
+                      make_button("Open All", "Tick", "✅", custom_id="x:appctl:openall", style=discord.ButtonStyle.success))
+
+
+async def refresh_apps(guild: discord.Guild):
+    """Redraws the public menu and the staff control panel after anything changed."""
+    cfg = app_config(guild.id)
+    if not cfg:
+        return
+    for key, embed, view in (("panel", apps_embed(guild, cfg), apps_view(guild.id, cfg)),
+                             ("control", apps_control_embed(guild, cfg), apps_control_view(cfg))):
+        ref = cfg.get(key) or {}
+        channel = guild.get_channel(ref.get("channel", 0))
+        if not channel or not ref.get("message"):
+            continue
+        try:
+            message = await channel.fetch_message(ref["message"])
+            await message.edit(embed=embed, view=view)
+        except discord.HTTPException:
+            pass
+
+
+async def set_one_application(ctx: commands.Context, number: int, closed: bool):
+    cfg = app_config(ctx.guild.id)
+    if not cfg:
+        return await ctx.send(st(f"Run `{ctx.clean_prefix}apply-setup` first."))
+    if not 1 <= number <= len(cfg["apps"]):
+        return await ctx.send(st(f"Choose a number from 1 to {len(cfg['apps'])}."))
+    cfg["apps"][number - 1]["closed"] = closed
+    set_setting(ctx.guild.id, "applications", cfg)
+    await refresh_apps(ctx.guild)
+    await ctx.send(embed=simple_card("Applications", f"**{cfg['apps'][number - 1]['name']}** is now **{'closed' if closed else 'open'}**.",
+                                     "staff", plain=True), allowed_mentions=NO_PINGS)
+
+
+@admin_command("apply-setup", "Create the applications channel (10 applications) and the staff-only review channel",
+               aliases=["applications-setup", "apps-setup"])
+async def cmd_apply_setup(ctx: commands.Context):
+    guild = ctx.guild
+    if ctx.interaction:
+        await ctx.defer(ephemeral=True)
+    if not guild.me.guild_permissions.manage_channels:
+        return await ctx.send(st("I need the Manage Channels permission."))
+    cfg = app_config(guild.id) or {"apps": default_apps()}
+    category = getattr(ctx.channel, "category", None)
+    me_access = discord.PermissionOverwrite(view_channel=True, send_messages=True, embed_links=True, attach_files=True,
+                                            read_message_history=True)
+    public = guild.get_channel(cfg.get("public", 0))
+    staff = guild.get_channel(cfg.get("staff", 0))
+    try:
+        if not public:
+            public = await guild.create_text_channel(
+                "\U0001F4DD・applications", category=category, reason="Applications channel",
+                overwrites={guild.default_role: discord.PermissionOverwrite(
+                    view_channel=True, read_message_history=True, send_messages=False, add_reactions=False,
+                    create_public_threads=False, create_private_threads=False), guild.me: me_access})
+        if not staff:
+            overwrites = {guild.default_role: discord.PermissionOverwrite(view_channel=False), guild.me: me_access}
+            for role in guild.roles:  # staff = every normal role that has Manage Server or Administrator
+                if not role.is_default() and not role.managed and (role.permissions.manage_guild or role.permissions.administrator):
+                    overwrites[role] = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+            staff = await guild.create_text_channel("\U0001F512・application-reviews", category=category, overwrites=overwrites,
+                                                    reason="Staff-only application review channel")
+    except discord.HTTPException as error:
+        return await ctx.send(st(f"I could not create the channels: {error}"[:1900]))
+    for key in ("panel", "control"):  # a second run replaces the old messages
+        ref = cfg.get(key) or {}
+        old_channel = guild.get_channel(ref.get("channel", 0))
+        if old_channel and ref.get("message"):
+            try:
+                await (await old_channel.fetch_message(ref["message"])).delete()
+            except discord.HTTPException:
+                pass
+    cfg.update(public=public.id, staff=staff.id)
+    try:
+        panel = await post_panel(public, "apps", {}, apps_embed(guild, cfg), apps_view(guild.id, cfg))
+        control = await post_panel(staff, "appctl", {}, apps_control_embed(guild, cfg), apps_control_view(cfg))
+    except discord.HTTPException as error:
+        return await ctx.send(st(f"I could not post the panels: {error}"[:1900]))
+    cfg["panel"] = {"channel": public.id, "message": panel.id}
+    cfg["control"] = {"channel": staff.id, "message": control.id}
+    set_setting(guild.id, "applications", cfg)
+    await ctx.send(st(f"Applications are ready. Menu with {len(cfg['apps'])} applications: {public.mention}. "
+                      f"Staff-only reviews and close/open control: {staff.mention}. "
+                      f"Change names, questions or the accepted role with `{ctx.clean_prefix}application edit <number>`."))
+
+
+@panel_handler("apps")
+async def apps_pick(interaction, action, data):
+    guild = interaction.guild
+    cfg = app_config(guild.id)
+    values = (interaction.data or {}).get("values") or []
+    if not cfg or not values or not values[0].isdigit() or int(values[0]) >= len(cfg["apps"]):
+        return await say(interaction, "This application is not available any more.")
+    index = int(values[0])
+    app = cfg["apps"][index]
+    source = f"{interaction.message.id}:{index}"
+    pending = f'%"applicant": {interaction.user.id}, "source": "{source}", "status": "Pending"%'
+    if app_blacklisted(guild.id, interaction.user.id):
+        return await say(interaction, "You are blacklisted and can not apply.")
+    if app_is_closed(guild.id, app):
+        return await say(interaction, f"The **{app['name']}** application is closed right now.")
+    if run_sql("SELECT 1 FROM panels WHERE kind='review' AND guild_id=? AND data LIKE ?", guild.id, pending):
+        return await say(interaction, f"You already have a **{app['name']}** application waiting.")
+
+    async def submit(i, answers):
+        fresh = app_config(i.guild_id) or cfg
+        review = i.guild.get_channel(fresh.get("staff", 0))
+        if not review or not can_post(review):
+            return await say(i, "The review channel is not available. Tell an admin to run apply-setup again.")
+        if app_blacklisted(i.guild_id, i.user.id):
+            return await say(i, "You are blacklisted and can not apply.")
+        if app_is_closed(i.guild_id, app):
+            return await say(i, f"The **{app['name']}** application is closed right now.")
+        if run_sql("SELECT 1 FROM panels WHERE kind='review' AND guild_id=? AND data LIKE ?", i.guild_id, pending):
+            return await say(i, f"You already have a **{app['name']}** application waiting.")
+        await i.response.defer(ephemeral=True)
+        body, cut = answers_text(answers, 3300, "Answers", icon=False)
+        text = f"**{app['name']}** application from {i.user.mention} (`{i.user.id}`)\n\n{body}"
+        files = []
+        if cut:  # some answers were shortened in the embed, so the complete application goes along as a file
+            text += "-# Some answers were shortened here. The full application is attached."
+            full = "\n\n".join(f"Q{n}. {q}\n{a or '-'}" for n, (q, a) in enumerate(answers, 1))
+            files = [discord.File(io.BytesIO(f"{app['name']} application from {i.user} ({i.user.id})\n\n{full}".encode()),
+                                  filename=f"application-{i.user.id}.txt")]
+        record = {"applicant": i.user.id, "source": source, "status": "Pending", "roles": [app["role"]] if app.get("role") else [],
+                  "text": text, "app": app["name"]}
+        view = panel_view(make_button("Accept", "Tick", "✅", custom_id="x:review:accept", style=discord.ButtonStyle.success),
+                          make_button("Reject", "wccrossmar", "❌", custom_id="x:review:reject", style=discord.ButtonStyle.secondary),
+                          make_button("Blacklist", "ban", "\U0001F6AB", custom_id="x:review:blacklist", style=discord.ButtonStyle.danger))
+        await post_panel(review, "review", record, simple_card("Application", text, "staff", plain=True), view, files=files)
+        await say(i, f"Your **{app['name']}** application was sent.")
+
+    async def failed(i, error):
+        print(f"Application form error: {error!r}")
+        try:
+            await say(i, "Something went wrong. Check my permissions and the console.")
+        except discord.HTTPException:
+            pass
+
+    questions = [q for q in app["questions"] if q][:MAX_APPLICATION_QUESTIONS]
+    await QuestionFlow("Application", questions, submit, failed, 1000).start(interaction)
+    try:  # reset the menu so the same application can be picked again
+        await interaction.message.edit(embed=apps_embed(guild, cfg), view=apps_view(guild.id, cfg))
+    except discord.HTTPException:
+        pass
+
+
+@panel_handler("appctl")
+async def apps_control(interaction, action, data):
+    if not interaction.user.guild_permissions.manage_guild:
+        return await say(interaction, "You need Manage Server to use this.")
+    guild = interaction.guild
+    cfg = app_config(guild.id)
+    if not cfg:
+        return await say(interaction, "Run apply-setup again.")
+    await interaction.response.defer(ephemeral=True)
+    if action == "toggle":
+        values = (interaction.data or {}).get("values") or []
+        if not values or not values[0].isdigit() or int(values[0]) >= len(cfg["apps"]):
+            return await say(interaction, "That application does not exist.")
+        app = cfg["apps"][int(values[0])]
+        app["closed"] = not app.get("closed")
+        set_setting(guild.id, "applications", cfg)
+        note = f"**{app['name']}** is now {'closed' if app['closed'] else 'open'}."
+    else:
+        closing = action == "closeall"
+        db.execute("INSERT OR REPLACE INTO app_state VALUES (?, ?)", (guild.id, 1 if closing else 0))
+        db.commit()
+        note = "All applications are closed." if closing else "All applications are open (the ones you closed one by one stay closed)."
+    await refresh_apps(guild)
+    await say(interaction, note)
+
+
+class AppEditView(OwnerView):
+    """Edit one of the 10 applications: name, emoji, questions and the role that an accepted applicant gets."""
+
+    def __init__(self, owner_id: int, guild_id: int, index: int):
+        super().__init__(owner_id, "manage_guild")
+        self.guild_id, self.index = guild_id, index
+        select = discord.ui.RoleSelect(placeholder="Role given when accepted (optional)", row=0, min_values=0, max_values=1)
+
+        async def role_chosen(interaction):
+            role = select.values[0] if select.values else None
+            if role:
+                problem = role_problem(interaction.guild, role, interaction.user)
+                if problem:
+                    return await say(interaction, problem)
+            self.change(role=role.id if role else None)
+            await interaction.response.edit_message(embed=self.preview())
+        select.callback = role_chosen
+        self.add_item(select)
+        self.add_button("Rename", "rename", "\U0001F4DD", self.rename, style=discord.ButtonStyle.primary, row=1)
+        self.add_button("Questions", "page", "❓", self.edit_questions, row=1)
+
+    def current(self):
+        cfg = app_config(self.guild_id)
+        return cfg, cfg["apps"][self.index]
+
+    def change(self, **fields):
+        cfg, app = self.current()
+        app.update(fields)
+        set_setting(self.guild_id, "applications", cfg)
+
+    def preview(self) -> discord.Embed:
+        _, app = self.current()
+        questions = "\n".join(f"{n}. {q if len(q) <= 90 else q[:89] + chr(0x2026)}" for n, q in enumerate(app["questions"], 1))
+        role = f"<@&{app['role']}>" if app.get("role") else "None"
+        return simple_card(f"Edit Application {self.index + 1}", f"{app['emoji']} **{app['name']}**\n**Role when accepted:** {role}\n"
+                           f"**Questions ({len(app['questions'])}/{MAX_APPLICATION_QUESTIONS}):**\n{questions}", "staff", plain=True)
+
+    async def refreshed(self, interaction):
+        await interaction.response.edit_message(embed=self.preview())
+        await refresh_apps(interaction.guild)
+
+    async def rename(self, interaction):
+        _, app = self.current()
+
+        async def submit(i, v):
+            emoji = v["emoji"]
+            if emoji and (emoji.startswith(":") or (emoji.isascii() and not emoji.startswith("<"))):
+                return await say(i, "That is not an emoji I can use. Nothing was changed.")
+            self.change(name=v["name"] or app["name"], emoji=emoji or app["emoji"])
+            await self.refreshed(i)
+        await interaction.response.send_modal(FormModal("Rename Application", [
+            ("name", "Name", {"default": app["name"], "max_length": 80}),
+            ("emoji", "Emoji", {"default": app["emoji"], "max_length": 60, "required": False})], submit))
+
+    async def edit_questions(self, interaction):
+        _, app = self.current()
+        current = app["questions"]
+
+        async def submit(i, v):
+            questions = [q.strip() for key in "abcd" for q in v[key].splitlines() if q.strip()]
+            if not 1 <= len(questions) <= MAX_APPLICATION_QUESTIONS:
+                return await say(i, f"Add 1 to {MAX_APPLICATION_QUESTIONS} questions, one per line (you wrote {len(questions)}). Nothing was changed.")
+            if any(len(q) > QUESTION_MAX_LEN for q in questions):
+                return await say(i, f"A question is longer than {QUESTION_MAX_LEN} characters. Nothing was changed.")
+            self.change(questions=questions)
+            await self.refreshed(i)
+        fields = [(key, f"Questions {n * 5 + 1}-{n * 5 + 5} (one per line)",
+                   {"default": "\n".join(current[n * 5:n * 5 + 5]), "long": True, "max_length": 4000, "required": n == 0,
+                    "placeholder": "Write each question on its own line." if n == 0 else "More questions (optional)"})
+                  for n, key in enumerate("abcd")]
+        await interaction.response.send_modal(FormModal(f"Questions (1-{MAX_APPLICATION_QUESTIONS})", fields, submit))
+
+
+@cmd_application.command(name="edit")
+@commands.has_permissions(manage_guild=True)
+async def cmd_application_edit(ctx: commands.Context, number: int):
+    cfg = app_config(ctx.guild.id)
+    if not cfg:
+        return await ctx.send(st(f"Run `{ctx.clean_prefix}apply-setup` first."))
+    if not 1 <= number <= len(cfg["apps"]):
+        return await ctx.send(st(f"Choose a number from 1 to {len(cfg['apps'])}."))
+    view = AppEditView(ctx.author.id, ctx.guild.id, number - 1)
+    await send_menu(ctx, view, view.preview())
 
 
 # ---------------- Reaction roles ----------------
@@ -9761,24 +10117,59 @@ TV_GLYPHS = {"name": "pencil", "limit": "hash", "lock": "lock", "hide": "cloud",
              "info": "info", "save": "folder", "reset": "gear", "fit": "wrench", "call": "bell"}
 
 
+THEME_PALETTES = {  # bg = picture background, tile = button tile, accent = color line of the embed. Change them here.
+    "ascend": {"bg": 0x191A19, "tile": 0x242624, "line": 0x343634, "accent": 0xFFFFFF, "text": 0xFFFFFF, "muted": 0xA0A3A0},
+    "frwr": {"bg": 0x151515, "tile": 0x202020, "line": 0x303030, "accent": 0xB5B5B5, "text": 0xF2F2F2, "muted": 0x9A9A9A},
+    "black": {"bg": 0x0D0D0F, "tile": 0x18181B, "line": 0x27272C, "accent": 0x7A7A86, "text": 0xF4F4F5, "muted": 0x8B8B94},
+    "white": {"bg": 0xF4F4F5, "tile": 0xFFFFFF, "line": 0xDADADD, "accent": 0x27272A, "text": 0x18181B, "muted": 0x6B6B73, "light": True},
+    "zyra": {"bg": 0x14101C, "tile": 0x1E1829, "line": 0x2E2540, "accent": 0xA855F7, "text": 0xF5F0FF, "muted": 0xA596BD},
+    "novamochi": {"bg": 0x1C1519, "tile": 0x2A1F25, "line": 0x3D2D36, "accent": 0xF9A8D4, "text": 0xFFF1F7, "muted": 0xC4A3B3},
+}
+
+
+def theme_palette() -> dict:
+    """Colors of the active theme. Put BOT_ACCENT=ff66aa in .env to use your own accent color instead."""
+    palette = dict(THEME_PALETTES.get(THEME, THEME_PALETTES["ascend"]))
+    custom = os.getenv("BOT_ACCENT", "").strip().lstrip("#")
+    if re.fullmatch(r"[0-9a-fA-F]{6}", custom):
+        palette["accent"] = int(custom, 16)
+    return palette
+
+
+def _hex(value: int) -> str:
+    return "#%06x" % value
+
+
 def draw_tv_panel() -> bytes:
-    """The voice panel picture: every button with its icon and name, in the same order as the buttons."""
+    """The voice panel picture: the whole interface (every button, same order as the real buttons) in the theme colors."""
     from PIL import Image, ImageDraw, ImageFont
+    pal = theme_palette()
     icons = simple_emoji_images()
-    cell_w, cell_h, pad, top = 240, 96, 24, 96
-    image = Image.new("RGB", (pad * 2 + cell_w * 5, top + cell_h * 5 + pad), "#191a19")
+    columns = 5
+    rows = (len(TV_BUTTONS) + columns - 1) // columns
+    cell_w, cell_h, pad, top = 232, 148, 34, 170
+    width, height = pad * 2 + cell_w * columns, top + cell_h * rows + pad
+    image = Image.new("RGB", (width, height), _hex(pal["bg"]))
     draw = ImageDraw.Draw(image)
-    draw.text((image.width / 2, top / 2 + 4), "VOICE CONTROLS", font=ImageFont.load_default(size=40),
-              fill="white", anchor="mm")
-    font = ImageFont.load_default(size=26)
+    draw.rectangle((0, 0, width, 10), fill=_hex(pal["accent"]))
+    draw.text((width / 2, 66), "VOICE CONTROLS", font=ImageFont.load_default(size=58), fill=_hex(pal["text"]), anchor="mm")
+    draw.text((width / 2, 118), "Control your own voice channel", font=ImageFont.load_default(size=30), fill=_hex(pal["muted"]), anchor="mm")
+    draw.rounded_rectangle((width / 2 - 70, 150, width / 2 + 70, 156), radius=3, fill=_hex(pal["accent"]))
+    font = ImageFont.load_default(size=34)
     for index, (action, _, _) in enumerate(TV_BUTTONS):
-        x, y = pad + cell_w * (index % 5), top + cell_h * (index // 5)
-        draw.rounded_rectangle((x + 6, y + 6, x + cell_w - 6, y + cell_h - 6), radius=18, fill="#242624")
+        x, y = pad + cell_w * (index % columns), top + cell_h * (index // columns)
+        draw.rounded_rectangle((x + 8, y + 8, x + cell_w - 8, y + cell_h - 8), radius=24, fill=_hex(pal["tile"]),
+                               outline=_hex(pal["line"]), width=2)
         data = icons.get(TV_GLYPHS[action])
         if data:
-            icon = Image.open(io.BytesIO(data)).convert("RGBA").resize((60, 60))
-            image.paste(icon, (x + 18, y + 18), icon)
-        draw.text((x + 92, y + cell_h / 2), action.title(), font=font, fill="white", anchor="lm")
+            icon = Image.open(io.BytesIO(data)).convert("RGBA").resize((68, 68), Image.LANCZOS)
+            if pal.get("light"):  # white icons would vanish on a light theme
+                tinted = Image.new("RGBA", icon.size, _hex(pal["text"]))
+                tinted.putalpha(icon.getchannel("A"))
+                icon = tinted
+            image.paste(icon, (x + (cell_w - 68) // 2, y + 20), icon)
+        label_color = "#e5484d" if action == "delete" else _hex(pal["text"])
+        draw.text((x + cell_w / 2, y + cell_h - 40), action.title(), font=font, fill=label_color, anchor="mm")
     out = io.BytesIO()
     image.save(out, "PNG")
     return out.getvalue()
@@ -9816,7 +10207,9 @@ async def post_vc_interface(ctx: commands.Context, title: str = "Ascend Voice In
         set_setting(guild.id, "tempvoice", {"creator": creator.id})
     text = (f"Join {creator.mention} to get your own voice channel, then press the buttons below to control it.\n"
             f"Only the channel owner can use them. Press **Claim** if the owner left.")
-    embed = simple_card(title, text, "live")  # the default emoji goes before any title
+    # a real embed (not a card) in the theme color; the invisible line makes it as wide as possible so the picture fills it
+    embed = BareEmbed(title=title[:250], description=text + "\n" + "\u2800" * EMBED_WIDTHS["large"], color=theme_palette()["accent"])
+    embed.keep_embed = True
     files = []
     if os.path.isfile(TV_IMAGE):
         files.append(discord.File(TV_IMAGE, filename="vc_panel.png"))
@@ -12724,7 +13117,6 @@ HELP_PAGES = {
         ("play", "[name, link or file]", "Music panel and play (voice chat only)"), ("skip", "", "Next song"), ("pause", "", "Pause"),
         ("resume", "", "Resume"), ("stop", "", "Stop and leave"), ("queue", "", "Show the queue"),
         ("nowplaying", "", "Current song"), ("volume", "<1-100>", "Set volume"),
-        ("application close", "", "Close applications (Manage Server)"), ("application blacklist", "@user", "Stop someone applying"),
         ("tts join", "", "Join your voice channel and read everyone's chat aloud"), ("tts leave", "", "Stop and leave"),
         ("soundtest", "", "Test voice (admin, {prefix} only)")]),
     "Server Setup": ("\u2699\uFE0F", [
@@ -12749,11 +13141,6 @@ HELP_PAGES = {
         ("antinuke whitelist", "", "Users and bots that are never punished"),
         ("antinuke whitelist add", "<@user>", "Never punish this user, allow this bot"),
         ("antinuke whitelist remove", "<@user>", "Remove from the whitelist")]),
-    "DM": ("\U0001F4EC", [
-        ("dmall", "<message>", "DM every member (also !small). Main owners and the dmall whitelist"),
-        ("dmallwhitelist", "", "Who may use dmall (main owners)"),
-        ("dmallwhitelist add", "<@user>", "Let a user use dmall"),
-        ("dmallwhitelist remove", "<@user>", "Remove a user from the dmall whitelist")]),
     "Owner": ("\U0001F451", [
         ("botowner", "", "List bot owners ({prefix} only)"), ("botowner add", "<@user>", "Main owner only ({prefix} only)"),
         ("botowner remove", "<@user>", "Main owner only ({prefix} only)")]),
@@ -14346,6 +14733,13 @@ async def messages_command(ctx: commands.Context, member: Optional[discord.Membe
 
 
 HELP_PAGES["Panels"][1].append(("interface", "[title]", "Voice panel with your own title (slash: /voice interface)"))
+HELP_PAGES["Panels"][1].extend([
+    ("apply-setup", "", "Create the applications channel (10 applications) and the staff-only review channel"),
+    ("application edit", "<number>", "Edit one application: name, questions, role (Manage Server)"),
+    ("application close", "[number]", "Close one application, or all when no number is given (Manage Server)"),
+    ("application open", "[number]", "Open one application, or all when no number is given (Manage Server)"),
+    ("application blacklist", "@user", "Stop someone applying"),
+])
 
 
 # ---------------- !migratedb: one-time copy of the old SQLite file (bot.db) into PostgreSQL (owner only) ----------------
