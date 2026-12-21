@@ -15,6 +15,7 @@ import random
 import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
 import threading
@@ -68,6 +69,11 @@ try:
     import yt_dlp  # finds songs for the play command
 except ImportError:
     yt_dlp = None
+
+try:
+    import edge_tts  # text to speech voices for the tts command
+except ImportError:
+    edge_tts = None
 
 def load_env_file():
     """Read KEY=value lines from a .env file next to bot.py. Host settings take priority."""
@@ -1022,7 +1028,9 @@ async def send_welcome(channel: discord.TextChannel, member: discord.Member, cfg
 ticket_lock = asyncio.Lock()
 
 MAX_TYPES = 10
-MAX_TICKET_QUESTIONS = 5   # a pop-up form holds 5 questions at most
+MAX_TICKET_QUESTIONS = 5   # questions per ticket category
+MAX_APPLICATION_QUESTIONS = 20
+QUESTION_MAX_LEN = 800     # one question may be this long (it is shown as normal text, not as a form title)
 DEFAULT_PANEL_MSG = "Choose a category below to open a ticket."
 DEFAULT_TICKET_MSG = "Hello {user}, describe your **{type}** issue. Staff will reply soon."
 
@@ -1170,9 +1178,7 @@ async def open_ticket(interaction: discord.Interaction, ticket_type: str, reset_
     for key, value in {"{user}": user.mention, "{type}": type_name, "{server}": guild.name}.items():
         text = text.replace(key, value)
     if answers:  # the questions and answers go ABOVE the ticket message, inside the same card
-        qa = "\n".join(f"**{number}. {question}**\n> {answer.replace(chr(10), chr(10) + '> ')}"
-                       for number, (question, answer) in enumerate(answers, 1))
-        text = f"### Questions\n{fit(qa, max(300, 3900 - len(text)))}\n{text}"
+        text = answers_text(answers, 3900 - len(text))[0] + text
     db.execute("INSERT OR REPLACE INTO ticket_cards VALUES (?, ?, ?)", (channel.id, type_name, text[:4096]))
     db.commit()
     embed = ticket_card(type_name, text, cfg, user.display_avatar.url)  # opener's avatar until someone claims
@@ -1193,26 +1199,107 @@ def ticket_questions(cfg: dict, type_name: str) -> list:
     return [q for q in ((cfg or {}).get("type_questions") or {}).get(type_name.lower(), []) if q][:MAX_TICKET_QUESTIONS]
 
 
-class TicketQuestionsModal(discord.ui.Modal):
-    """The pop-up with the questions of one category. The answers are shown above the message in the new ticket."""
+def answers_text(answers: list, budget: int, heading: str = "Questions") -> tuple:
+    """Questions and answers as clean text for an embed. Returns (text, cut) where cut is True when answers were shortened."""
+    count = len(answers)
+    head = f"### {e('page')} {heading}\n"
+    room = max(400, budget - len(head))
+    fixed = sum(len(question) + 45 for question, _ in answers)
+    per_answer = max(80, (room - fixed) // max(count, 1))
+    blocks, cut = [], False
+    for number, (question, answer) in enumerate(answers, 1):
+        answer = (answer or "").strip() or "-"
+        if len(answer) > per_answer:
+            answer, cut = fit(answer, per_answer - 1).rstrip() + "\u2026", True
+        quoted = "\n".join(f"> {line}" if line.strip() else ">" for line in answer.split("\n"))
+        blocks.append(f"-# QUESTION {number} OF {count}\n**{question}**\n{quoted}")
+    return head + "\n\n".join(blocks) + "\n\n", cut
 
-    def __init__(self, ticket_type: str, questions: list):
-        super().__init__(title=f"{split_type(ticket_type)[1]} Ticket"[:45])
-        self.ticket_type, self.questions, self.inputs = ticket_type, questions, []
-        for question in questions:
-            item = discord.ui.TextInput(
-                label=question if len(question) <= 45 else question[:44] + "\u2026",  # a form label holds 45 characters
-                placeholder=question[:100] if len(question) > 45 else None,  # the full question while the box is empty
-                style=discord.TextStyle.paragraph, required=True, max_length=500)
-            self.inputs.append(item)
-            self.add_item(item)
+
+def question_pages(questions: list) -> list:
+    """Splits questions into pop-up pages (a pop-up holds 5 parts). A short question is 1 part (it is the box title),
+    a long one is 2 parts (the full question as text, then the answer box). Returns lists of question numbers."""
+    pages, page, slots, chars = [], [], 0, 0
+    for number, question in enumerate(questions):
+        long = len(question) > 100
+        cost, size = (2, len(question) + 20) if long else (1, 0)
+        if page and (slots + cost > 5 or chars + size > 3200):
+            pages.append(page)
+            page, slots, chars = [], 0, 0
+        page.append(number)
+        slots += cost
+        chars += size
+    if page:
+        pages.append(page)
+    return pages
+
+
+class QuestionPageModal(discord.ui.Modal):
+    """One page of questions. Every question is shown in full, whatever its length."""
+
+    def __init__(self, flow: "QuestionFlow", index: int):
+        total = len(flow.pages)
+        super().__init__(title=(flow.title if total == 1 else f"{flow.title} ({index + 1}/{total})")[:45])
+        self.flow, self.index, self.boxes = flow, index, {}
+        for number in flow.pages[index]:
+            question = flow.questions[number]
+            box = discord.ui.TextInput(style=discord.TextStyle.paragraph, required=True, max_length=flow.answer_max,
+                                       placeholder="Type your answer here")
+            self.boxes[number] = box
+            if len(question) <= 45:
+                self.add_item(discord.ui.Label(text=question, component=box))
+            elif len(question) <= 100:
+                self.add_item(discord.ui.Label(text=f"Question {number + 1}", description=question, component=box))
+            else:
+                self.add_item(discord.ui.TextDisplay(f"### Question {number + 1}\n{question}"))
+                self.add_item(discord.ui.Label(text=f"Your answer to question {number + 1}", component=box))
 
     async def on_submit(self, interaction: discord.Interaction):
-        answers = [(question, box.value.strip()) for question, box in zip(self.questions, self.inputs)]
-        await open_ticket(interaction, self.ticket_type, answers=answers)
+        for number, box in self.boxes.items():
+            self.flow.answers[number] = box.value.strip()
+        await self.flow.next(interaction, self.index + 1)
 
     async def on_error(self, interaction: discord.Interaction, error: Exception):
-        await report_ticket_error(interaction, error)
+        await self.flow.fail(interaction, error)
+
+
+class QuestionContinueView(discord.ui.View):
+    def __init__(self, flow: "QuestionFlow", index: int):
+        super().__init__(timeout=900)
+        self.flow, self.index = flow, index
+
+    @discord.ui.button(label="Continue", style=discord.ButtonStyle.primary)
+    async def go(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await interaction.response.send_modal(QuestionPageModal(self.flow, self.index))
+
+
+class QuestionFlow:
+    """Asks any number of questions of any length: pop-up page by page, then calls finish(interaction, [(question, answer)])."""
+
+    def __init__(self, title: str, questions: list, finish, on_error=None, answer_max: int = 1000):
+        self.title, self.questions, self.finish, self.on_error, self.answer_max = title, list(questions), finish, on_error, answer_max
+        self.pages, self.answers = question_pages(self.questions), {}
+
+    async def start(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(QuestionPageModal(self, 0))
+
+    async def next(self, interaction: discord.Interaction, index: int):
+        if index >= len(self.pages):
+            return await self.finish(interaction, [(q, self.answers.get(n, "")) for n, q in enumerate(self.questions)])
+        done = sum(len(page) for page in self.pages[:index])
+        embed = simple_card(self.title, f"Your answers to the first **{done}** of **{len(self.questions)}** questions are saved.\n"
+                                        f"Press **Continue** for part {index + 1} of {len(self.pages)}.", "page")
+        embed.keep_embed = True
+        await interaction.response.send_message(embed=embed, view=QuestionContinueView(self, index), ephemeral=True)
+
+    async def fail(self, interaction: discord.Interaction, error: Exception):
+        if self.on_error:
+            return await self.on_error(interaction, error)
+        print(f"Question form error: {error!r}")
+        try:
+            await say(interaction, "Something went wrong. Check my permissions and the console.")
+        except discord.HTTPException:
+            pass
 
 
 async def report_ticket_error(interaction: discord.Interaction, error: Exception):
@@ -1246,7 +1333,9 @@ async def _start_ticket(interaction: discord.Interaction, ticket_type: str, rese
         existing = guild.get_channel(channel_id)
         if existing:
             return await say(interaction, f"You already have a ticket: {existing.mention}")
-    await interaction.response.send_modal(TicketQuestionsModal(ticket_type, questions))
+    async def finish(i: discord.Interaction, answers: list):
+        await open_ticket(i, ticket_type, answers=answers)
+    await QuestionFlow(f"{split_type(ticket_type)[1]} Ticket", questions, finish, report_ticket_error, 1000).start(interaction)
     try:  # reset the panel now, so the same category can be picked again even if the form is closed
         if reset_menu:
             await refresh_ticket_panel(interaction.message, guild, types, cfg)
@@ -1568,7 +1657,7 @@ async def finish_ticket(guild: discord.Guild, channel: discord.TextChannel, clos
                 if m.reference and isinstance(m.reference.resolved, discord.Message):
                     reply = f"Reply to {m.reference.resolved.author}: {m.reference.resolved.clean_content[:80]}"
                 msgs.append({
-                    "id": m.id, "author": str(m.author), "author_id": m.author.id, "bot": m.author.bot,
+                    "id": m.id, "ts": int(m.created_at.timestamp()), "author": str(m.author), "author_id": m.author.id, "bot": m.author.bot,
                     "avatar": m.author.display_avatar.url, "time": utc_text(m.created_at),
                     "edited": utc_text(m.edited_at) if m.edited_at else "", "content": m.clean_content, "reply": reply,
                     "pinned": m.pinned,
@@ -1597,9 +1686,47 @@ async def finish_ticket(guild: discord.Guild, channel: discord.TextChannel, clos
             page = build_html_transcript(channel.name, guild.name, info, stats, people, msgs)
             transcript = discord.File(io.BytesIO("\n".join(header + lines).encode()), filename=f"{channel.name}.txt")
             transcript_html = discord.File(io.BytesIO(page.encode()), filename=f"{channel.name}.html")
-            await log_channel.send(f"Ticket closed: {channel.name}\n{summary}\nFirst staff reply after: {reply_text}\n"
-                                   f"Messages: {len(msgs)} from {len(people)} people, attachments: {attachment_total}",
-                                   files=[transcript, transcript_html], allowed_mentions=discord.AllowedMentions.none())
+            kind = db.execute("SELECT type_name FROM ticket_cards WHERE channel_id=?", (channel.id,)).fetchone()
+            robot, person = "\U0001F916", "\U0001F464"
+            top = "\n".join(f"{robot if bot else person} <@{uid}> - **{count}** message{'s' if count != 1 else ''}"
+                            for name, uid, count, bot in people[:8])
+            embed = card(title="Ticket Transcript", icon="ticket", color=embed_color(cfg),
+                         description=f"**{discord.utils.escape_markdown(channel.name)}** was closed.\n"
+                                     f"The full transcript is attached to this message (`.html` and `.txt`).")
+            embed.add_field(name="Opened by", value=f"<@{opener_id}>\n`{opener_id}`", inline=True)
+            embed.add_field(name="Closed by", value=(getattr(closer, "mention", None) or str(closer)) + (f"\n`{closer_id}`" if closer_id else ""), inline=True)
+            embed.add_field(name="Claimed by", value=f"<@{claimed_by}>\n`{claimed_by}`" if claimed_by else "Nobody", inline=True)
+            embed.add_field(name="Category", value=(kind[0] if kind else category)[:200], inline=True)
+            embed.add_field(name="Open for", value=open_for, inline=True)
+            embed.add_field(name="First staff reply", value=reply_text, inline=True)
+            embed.add_field(name="Opened", value=f"<t:{int(opened_at.timestamp())}:F>", inline=True)
+            embed.add_field(name="Closed", value=f"<t:{int(closed_at.timestamp())}:F>", inline=True)
+            embed.add_field(name="Messages", value=f"{len(msgs)} from {len(people)} people\n{attachment_total} attachment{'s' if attachment_total != 1 else ''}", inline=True)
+            embed.add_field(name="Participants", value=fit(top or "Nobody", 1024), inline=False)
+            if note.strip():
+                embed.add_field(name="Note", value=fit(note.strip(), 1000), inline=False)
+            embed.set_footer(text=f"Ticket ID {channel.id}")
+            embed.timestamp = closed_at
+            embeds = [embed]
+            # a readable preview of the conversation (people only, no bot messages), inside the 6000 character embed limit
+            room = min(3500, 5600 - len(embed))
+            preview, used, shown = [], 0, 0
+            for m in msgs:
+                if m["bot"]:
+                    continue
+                line = (f"**{discord.utils.escape_markdown(m['author'])}** - <t:{m['ts']}:t>\n"
+                        f"{fit(m['content'].strip(), 280) or '*attachment*'}" + (" *(edited)*" if m["edited"] else ""))
+                if used + len(line) + 2 > room:
+                    break
+                preview.append(line)
+                used += len(line) + 2
+                shown += 1
+            if preview:
+                total_people = sum(1 for m in msgs if not m["bot"])
+                more = f"\n\n-# Showing {shown} of {total_people} messages. Open the attached transcript for everything." if shown < total_people else ""
+                embeds.append(card(title="Conversation", icon="page", color=embed_color(cfg),
+                                   description="\n\n".join(preview) + more))
+            await log_channel.send(embeds=embeds, files=[transcript, transcript_html], allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             await channel.send(st("Could not save the transcript, so the ticket was kept. Check my log channel permissions."))
             return False
@@ -2517,7 +2644,7 @@ class TicketTypeMsgModal(discord.ui.Modal, title="Category Message and Questions
         self.add_item(self.text)
         self.questions = discord.ui.TextInput(
             label=f"Questions (one per line, {MAX_TICKET_QUESTIONS} max)", style=discord.TextStyle.paragraph, required=False,
-            max_length=700, default="\n".join(setup.type_questions.get(name.lower()) or [])[:700],
+            max_length=4000, default="\n".join(setup.type_questions.get(name.lower()) or [])[:4000],
             placeholder="What is your in-game name?\nWhat do you need help with?")
         self.add_item(self.questions)
 
@@ -2527,8 +2654,9 @@ class TicketTypeMsgModal(discord.ui.Modal, title="Category Message and Questions
         if len(questions) > MAX_TICKET_QUESTIONS:
             return await interaction.response.send_message(
                 st(f"Use {MAX_TICKET_QUESTIONS} questions at most (you wrote {len(questions)}). Nothing was changed."), ephemeral=True)
-        if any(len(q) > 100 for q in questions):
-            return await interaction.response.send_message(st("A question is too long. Keep each one under 100 characters. Nothing was changed."), ephemeral=True)
+        if any(len(q) > QUESTION_MAX_LEN for q in questions):
+            return await interaction.response.send_message(
+                st(f"A question is longer than {QUESTION_MAX_LEN} characters. Nothing was changed."), ephemeral=True)
         if value:
             self.setup.type_msgs[self.name.lower()] = value
             note = f"Saved the ticket message for **{self.name}**."
@@ -4205,6 +4333,8 @@ async def servericon(ctx: commands.Context):
 db.execute("CREATE TABLE IF NOT EXISTS warnings (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, reason TEXT)")
 db.execute("CREATE TABLE IF NOT EXISTS ticket_blacklist (guild_id INTEGER, user_id INTEGER, PRIMARY KEY (guild_id, user_id))")
 db.execute("CREATE TABLE IF NOT EXISTS ticket_claims (channel_id INTEGER PRIMARY KEY, staff_id INTEGER)")
+db.execute("CREATE TABLE IF NOT EXISTS tts_voices (user_id INTEGER PRIMARY KEY, voice TEXT)")  # one voice per person, kept for good
+db.execute("CREATE TABLE IF NOT EXISTS tts_users (guild_id INTEGER, user_id INTEGER, enabled INTEGER, PRIMARY KEY (guild_id, user_id))")
 db.execute("CREATE TABLE IF NOT EXISTS mod_cases (id INTEGER PRIMARY KEY AUTOINCREMENT, guild_id INTEGER, user_id INTEGER, mod_id INTEGER, action TEXT, reason TEXT, ts INTEGER)")
 db.execute("CREATE TABLE IF NOT EXISTS tempbans (guild_id INTEGER, user_id INTEGER, due INTEGER, PRIMARY KEY (guild_id, user_id))")
 db.execute("CREATE TABLE IF NOT EXISTS bot_owners (user_id INTEGER PRIMARY KEY)")
@@ -5720,8 +5850,9 @@ def panel_view(*items) -> discord.ui.View:
 
 
 async def post_panel(channel, kind: str, data: dict, embed: discord.Embed, view: discord.ui.View,
-                     content: Optional[str] = None) -> discord.Message:
-    message = await channel.send(content, embed=embed, view=view, allowed_mentions=NO_PINGS)
+                     content: Optional[str] = None, files: Optional[list] = None) -> discord.Message:
+    extra = {"files": files} if files else {}
+    message = await channel.send(content, embed=embed, view=view, allowed_mentions=NO_PINGS, **extra)
     save_panel(message, kind, data)
     return message
 
@@ -6760,7 +6891,8 @@ async def stream_link(song: dict) -> tuple:
         address = info["url"]
         song.update(make_song(info))
     sent = info.get("http_headers") or {}
-    song["headers"] = {k: v for k, v in sent.items() if k.lower() in ("referer", "origin", "cookie", "authorization")}
+    keep = ("referer", "origin", "cookie", "authorization", "accept", "accept-language", "sec-fetch-mode")
+    song["headers"] = {k: v for k, v in sent.items() if k.lower() in keep}
     return address, sent.get("User-Agent")
 
 
@@ -6823,7 +6955,18 @@ def ensure_opus() -> bool:
     return False
 
 
-def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str], volume: float, headers: Optional[dict] = None):
+def start_puller(page: str, err) -> "subprocess.Popen":
+    """yt-dlp downloads the song itself and hands it to FFmpeg. Used when the site refuses FFmpeg's direct link (403)."""
+    command = [sys.executable, "-m", "yt_dlp", "-f", "bestaudio/best", "-o", "-", "-q", "--no-warnings",
+               "--no-playlist", "--no-part", "--socket-timeout", "15"]
+    runtime = deno_path()
+    if runtime:
+        command += ["--js-runtimes", f"deno:{runtime}"]
+    return subprocess.Popen(command + [page], stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL)
+
+
+def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str], volume: float, headers: Optional[dict] = None,
+                page: Optional[str] = None, piped: bool = False):
     program = ffmpeg_path()
     if not program:
         raise MusicError("FFmpeg was not found.")
@@ -6838,35 +6981,74 @@ def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str],
     log, started = tempfile.TemporaryFile(), time.monotonic()
     data = music_data(guild.id)
     ticket = data["ticket"]
+    puller, pull_log = None, None
+    if piped:  # the direct link was refused: yt-dlp pulls the audio and FFmpeg reads it from the pipe
+        pull_log = tempfile.TemporaryFile()
+        puller = start_puller(page, pull_log)
+        address, before = puller.stdout, ""
+
+    def read_log(handle) -> str:
+        try:
+            handle.seek(0)
+            return handle.read().decode("utf-8", "replace").strip()[-500:]
+        except (OSError, ValueError):
+            return ""
+
+    def retry_piped():  # runs in the event loop
+        voice_now = guild.voice_client
+        if ticket != data["ticket"] or not voice_now or not voice_now.is_connected():
+            return play_next(guild)
+        try:
+            start_audio(guild, voice_now, address, None, volume, None, page, True)
+        except Exception as error:
+            print(f"Pipe fallback failed: {error!r}")
+            loop.create_task(music_tell(data, content=st(f"The song stopped right away. Reason: {str(error)[:200]}")))
+            play_next(guild)
 
     def finished(error):  # runs in another thread
         if error:
             print(f"Music error: {error}")
-        try:
-            log.seek(0)
-            text = log.read().decode("utf-8", "replace").strip()[-500:]
-            log.close()
-        except (OSError, ValueError):
-            text = ""
-        quick = time.monotonic() - started < 5 and bool(error or text)
+        text = read_log(log)
+        pull_text = read_log(pull_log) if pull_log else ""
+        for handle in (log, pull_log):
+            try:
+                handle and handle.close()
+            except OSError:
+                pass
+        if puller:
+            try:
+                puller.kill()
+                puller.wait(timeout=5)
+            except Exception:
+                pass
+        if piped and pull_text:
+            text = pull_text
+        quick = time.monotonic() - started < (15 if piped else 5) and bool(error or text)
         if quick and ticket == data["ticket"]:
             print(f"FFmpeg stopped early: {text}")
+            refused = any(word in f"{error} {text}".lower() for word in ("403", "forbidden", "access denied"))
+            if refused and not piped and page:
+                print("The direct link was refused (403). Trying again through yt-dlp.")
+                loop.call_soon_threadsafe(retry_piped)
+                return
             reason = str(error or text.splitlines()[-1])
             reason = re.sub(r"https?://\S+", "[link]", reason)[:300]
             asyncio.run_coroutine_threadsafe(
                 music_tell(data, content=st(f"The song stopped right away. Reason: {reason}")), loop)
         loop.call_soon_threadsafe(play_next, guild)
 
-    before = "-loglevel error " + before
-    source = discord.FFmpegPCMAudio(address, executable=program, before_options=before, options="-vn", stderr=log)
+    before = ("-loglevel error " + before).strip()
+    source = discord.FFmpegPCMAudio(address, executable=program, before_options=before, options="-vn", stderr=log, pipe=piped)
     try:
         voice.play(discord.PCMVolumeTransformer(source, volume=volume), after=finished)
     except discord.opus.OpusNotLoaded:  # host without the Opus library: let FFmpeg encode instead
         source.cleanup()
-        voice.play(discord.FFmpegOpusAudio(address, executable=program, before_options=before, bitrate=128,
+        voice.play(discord.FFmpegOpusAudio(address, executable=program, before_options=before, bitrate=128, pipe=piped,
                                            options=f"-vn -filter:a volume={volume}"), after=finished)
     except discord.ClientException:
         source.cleanup()
+        if puller:
+            puller.kill()
         raise
 
 
@@ -6892,7 +7074,8 @@ async def start_song(guild: discord.Guild, song: dict, ticket: int):
         if not voice or not voice.is_connected():
             data["loading"] = False
             return
-        start_audio(guild, voice, address, agent, data["volume"], song.get("headers"))
+        start_audio(guild, voice, address, agent, data["volume"], song.get("headers"),
+                    page=song["url"] if song.get("online") else None)
     except Exception as error:
         if ticket != data["ticket"]:
             return
@@ -7070,6 +7253,210 @@ class MusicView(IconView):
 
 VOICE_FAILED = ("I could not join your voice channel. Check my permissions, requirements.txt "
                 "(discord.py[voice]) and the console.")
+
+
+# ---------------- Text to speech (!tts enable / !tts disable) ----------------
+# Everyone who turns it on gets a random voice (male or female) that is saved for good, so a person always sounds the same.
+TTS_VOICES = {
+    "male": ["en-US-GuyNeural", "en-US-ChristopherNeural", "en-US-EricNeural", "en-US-AndrewNeural", "en-GB-RyanNeural"],
+    "female": ["en-US-JennyNeural", "en-US-AriaNeural", "en-US-AvaNeural", "en-US-EmmaNeural", "en-GB-SoniaNeural"],
+}
+TTS_MAX_QUEUE = 5
+TTS_MAX_CHARS = 250
+TTS_IDLE_LEAVE = 120  # seconds of silence before a bot that only joined for tts leaves again
+tts_state = {}
+tts_cooldown = {}
+
+
+def tts_data(guild_id: int) -> dict:
+    data = tts_state.get(guild_id)
+    if data is None:
+        data = tts_state[guild_id] = {"queue": [], "task": None, "stamp": 0, "joined": False}
+    return data
+
+
+def tts_gender(voice: str) -> str:
+    return "male" if voice in TTS_VOICES["male"] else "female"
+
+
+def tts_voice_of(user_id: int) -> str:
+    """The saved voice of this person. The first time, a random male or female voice is picked and kept."""
+    row = db.execute("SELECT voice FROM tts_voices WHERE user_id=?", (user_id,)).fetchone()
+    if row and row[0]:
+        return row[0]
+    voice = random.choice(TTS_VOICES[random.choice(("male", "female"))])
+    db.execute("INSERT OR REPLACE INTO tts_voices VALUES (?, ?)", (user_id, voice))
+    db.commit()
+    return voice
+
+
+def tts_is_on(guild_id: int, user_id: int) -> bool:
+    row = db.execute("SELECT enabled FROM tts_users WHERE guild_id=? AND user_id=?", (guild_id, user_id)).fetchone()
+    return bool(row and row[0])
+
+
+def tts_set(guild_id: int, user_id: int, on: bool):
+    db.execute("INSERT OR REPLACE INTO tts_users VALUES (?, ?, ?)", (guild_id, user_id, 1 if on else 0))
+    db.commit()
+
+
+def tts_clean(message: discord.Message) -> str:
+    text = message.clean_content
+    text = re.sub(r"https?://\S+", "link", text)
+    text = re.sub(r"<a?:\w+:\d+>", "", text)
+    text = re.sub(r"[*_~`|>#]+", "", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text[:TTS_MAX_CHARS]
+
+
+def tts_remove(path: str):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+
+
+async def tts_idle_leave(guild: discord.Guild, stamp: int):
+    await asyncio.sleep(TTS_IDLE_LEAVE)
+    data = tts_data(guild.id)
+    voice, music = guild.voice_client, music_data(guild.id)
+    if data["stamp"] != stamp or not data["joined"] or not voice or not voice.is_connected():
+        return
+    if data["queue"] or voice.is_playing() or voice.is_paused() or music["loading"] or music["queue"] or music["now"]:
+        return
+    data["joined"] = False
+    try:
+        await voice.disconnect()
+    except discord.HTTPException:
+        pass
+
+
+async def tts_worker(guild: discord.Guild):
+    data, loop = tts_data(guild.id), asyncio.get_running_loop()
+    try:
+        while data["queue"]:
+            voice, music = guild.voice_client, music_data(guild.id)
+            if not voice or not voice.is_connected() or voice.is_playing() or voice.is_paused() or music["loading"]:
+                data["queue"].clear()  # music has the voice channel right now
+                break
+            voice_name, text = data["queue"].pop(0)
+            path = os.path.join(tempfile.gettempdir(), f"tts_{guild.id}_{time.time_ns()}.mp3")
+            try:
+                await asyncio.wait_for(edge_tts.Communicate(text, voice_name).save(path), 30)
+            except Exception as error:
+                print(f"TTS could not make the sound: {error!r}")
+                tts_remove(path)
+                continue
+            finished = asyncio.Event()
+
+            def after(error, path=path):  # runs in another thread
+                if error:
+                    print(f"TTS playback error: {error}")
+                tts_remove(path)
+                loop.call_soon_threadsafe(finished.set)
+
+            try:
+                ensure_opus()
+                program = ffmpeg_path()
+                source = discord.FFmpegPCMAudio(path, executable=program, before_options="-loglevel error", options="-vn")
+                try:
+                    voice.play(discord.PCMVolumeTransformer(source, volume=1.0), after=after)
+                except discord.opus.OpusNotLoaded:
+                    source.cleanup()
+                    voice.play(discord.FFmpegOpusAudio(path, executable=program, before_options="-loglevel error",
+                                                       bitrate=128, options="-vn"), after=after)
+            except Exception as error:  # for example music started at the same moment
+                print(f"TTS could not play: {error!r}")
+                tts_remove(path)
+                continue
+            try:
+                await asyncio.wait_for(finished.wait(), 120)
+            except asyncio.TimeoutError:
+                voice.stop()
+    finally:
+        data["task"] = None
+        data["stamp"] += 1
+        play_next(guild)  # music that waited for the voice goes on
+        if data["joined"]:
+            loop.create_task(tts_idle_leave(guild, data["stamp"]))
+
+
+@bot.listen("on_message")
+async def tts_listener(message: discord.Message):
+    if edge_tts is None or not message.guild or message.author.bot or not message.content:
+        return
+    member = message.author
+    if not isinstance(member, discord.Member) or not member.voice or not member.voice.channel:
+        return
+    if message.channel.id != member.voice.channel.id:  # only the chat of the voice channel the person is in
+        return
+    if not tts_is_on(message.guild.id, member.id):
+        return
+    if (await bot.get_context(message)).valid or noprefix_command(bot, message.content):
+        return
+    text = tts_clean(message)
+    if not re.search(r"\w", text):
+        return
+    now = time.monotonic()
+    if now - tts_cooldown.get(member.id, 0) < 2:
+        return
+    tts_cooldown[member.id] = now
+    guild, data, music = message.guild, tts_data(message.guild.id), music_data(message.guild.id)
+    if len(data["queue"]) >= TTS_MAX_QUEUE:
+        return
+    voice = guild.voice_client
+    if voice and voice.is_connected():
+        if voice.channel != member.voice.channel:
+            return
+        if (voice.is_playing() or voice.is_paused() or music["loading"]) and not data["task"]:
+            return  # a song is playing, tts waits for a free moment
+    else:
+        perms = member.voice.channel.permissions_for(guild.me)
+        if not (perms.connect and perms.speak) or voice_missing() or not ffmpeg_path():
+            return
+        try:
+            async with music["lock"]:
+                await join_voice(guild, member.voice.channel)
+            data["joined"] = True
+        except Exception as error:
+            print(f"TTS could not join voice: {error!r}")
+            return
+    data["queue"].append((tts_voice_of(member.id), text))
+    if not data["task"]:
+        data["task"] = asyncio.get_running_loop().create_task(tts_worker(guild))
+
+
+def tts_card(ctx: commands.Context, title: str, text: str) -> discord.Embed:
+    return simple_card(title, text, "music")
+
+
+@bot.group(name="tts", invoke_without_command=True)
+@commands.guild_only()
+async def cmd_tts(ctx: commands.Context):
+    voice = tts_voice_of(ctx.author.id) if tts_is_on(ctx.guild.id, ctx.author.id) else None
+    state = f"**On.** Your voice is **{tts_gender(voice)}** (`{voice}`)." if voice else "**Off.**"
+    await ctx.send(embed=tts_card(ctx, "Text to Speech", f"{state}\nUse `{ctx.clean_prefix}tts enable` or `{ctx.clean_prefix}tts disable`."),
+                   allowed_mentions=NO_PINGS)
+
+
+@cmd_tts.command(name="enable", aliases=["on"])
+@commands.guild_only()
+async def cmd_tts_enable(ctx: commands.Context):
+    if edge_tts is None:
+        return await ctx.send(st("I need the edge-tts package for this. Add the line  edge-tts  to requirements.txt and restart."))
+    voice = tts_voice_of(ctx.author.id)
+    tts_set(ctx.guild.id, ctx.author.id, True)
+    await ctx.send(embed=tts_card(ctx, "Text to Speech On", (
+        f"Your messages are now read aloud. Your voice is **{tts_gender(voice)}** (`{voice}`) and stays the same every time.\n"
+        "Join a voice channel and type in **that voice channel's chat**. I join by myself.")), allowed_mentions=NO_PINGS)
+
+
+@cmd_tts.command(name="disable", aliases=["off"])
+@commands.guild_only()
+async def cmd_tts_disable(ctx: commands.Context):
+    tts_set(ctx.guild.id, ctx.author.id, False)
+    await ctx.send(embed=tts_card(ctx, "Text to Speech Off", "I will not read your messages any more. Your voice is saved for next time."),
+                   allowed_mentions=NO_PINGS)
 
 
 @bot.hybrid_command(name="play", description="Play a song by name or link")
@@ -8000,7 +8387,9 @@ class PanelBuilderView(OwnerView):
             lines.append("**Roles:** " + (" ".join(f"<@&{r}>" for r in self.role_ids) or "None selected"))
         if self.kind == "apply":
             lines.append(f"**Review channel:** {f'<#{self.review_id}>' if self.review_id else 'Not selected'}")
-            lines.append(f"**Questions:**\n{self.questions}")
+            shown = self.questions.splitlines()
+            lines.append(f"**Questions ({len(shown)}/{MAX_APPLICATION_QUESTIONS}):**\n" + "\n".join(
+                f"{n}. {q if len(q) <= 90 else q[:89] + chr(0x2026)}" for n, q in enumerate(shown, 1)))
         if self.kind == "reaction":
             lines.append("**Emoji roles:**\n" + ("\n".join(f"{a} <@&{b}>" for a, b in self.pairs) or "None added"))
         lines.append(f"\n**Panel title:** {self.title_text}\n{self.body[:1500]}")
@@ -8024,14 +8413,21 @@ class PanelBuilderView(OwnerView):
             ("body", "Message", {"default": self.body, "long": True, "max_length": 3000})], submit))
 
     async def edit_questions(self, interaction):
+        current = self.questions.splitlines()
+
         async def submit(i, v):
-            questions = [q.strip() for q in v["questions"].splitlines() if q.strip()]
-            if not 1 <= len(questions) <= 5:
-                return await say(i, "Add 1 to 5 questions, one per line.")
-            self.questions = "\n".join(q[:200] for q in questions)
+            questions = [q.strip() for key in "abcd" for q in v[key].splitlines() if q.strip()]
+            if not 1 <= len(questions) <= MAX_APPLICATION_QUESTIONS:
+                return await say(i, f"Add 1 to {MAX_APPLICATION_QUESTIONS} questions, one per line (you wrote {len(questions)}). Nothing was changed.")
+            if any(len(q) > QUESTION_MAX_LEN for q in questions):
+                return await say(i, f"A question is longer than {QUESTION_MAX_LEN} characters. Nothing was changed.")
+            self.questions = "\n".join(questions)
             await i.response.edit_message(embed=self.preview())
-        await interaction.response.send_modal(FormModal("Application Questions", [
-            ("questions", "One question per line (max 5)", {"default": self.questions, "long": True})], submit))
+        fields = [(key, f"Questions {n * 5 + 1}-{n * 5 + 5} (one per line)",
+                   {"default": "\n".join(current[n * 5:n * 5 + 5]), "long": True, "max_length": 4000, "required": n == 0,
+                    "placeholder": "Write each question on its own line. Any length." if n == 0 else "More questions (optional)"})
+                  for n, key in enumerate("abcd")]
+        await interaction.response.send_modal(FormModal(f"Application Questions (1-{MAX_APPLICATION_QUESTIONS})", fields, submit))
 
     async def edit_pairs(self, interaction):
         async def submit(i, v):
@@ -8228,7 +8624,7 @@ async def apply_buttons(interaction, action, data):
                f'%"applicant": {interaction.user.id}, "source": {panel_id}, "status": "Pending"%'):
         return await say(interaction, "You already have an application waiting.")
 
-    async def submit(i, values):
+    async def submit(i, answers):
         review = i.guild.get_channel(data["review"])
         if not review or not can_post(review):
             return await say(i, "The review channel is not available. Tell an admin.")
@@ -8236,18 +8632,29 @@ async def apply_buttons(interaction, action, data):
                    f'%"applicant": {i.user.id}, "source": {panel_id}, "status": "Pending"%'):
             return await say(i, "You already have an application waiting.")
         await i.response.defer(ephemeral=True)
-        text = f"From {i.user.mention} (`{i.user.id}`)\n" + "\n".join(
-            f"\n**{question}**\n{values[f'q{n}'][:600]}" for n, question in enumerate(data["questions"]))
+        body, cut = answers_text(answers, 3300, "Answers")
+        text = f"From {i.user.mention} (`{i.user.id}`)\n\n{body}"
+        files = []
+        if cut:  # some answers were shortened in the embed, so the complete application goes along as a file
+            text += "-# Some answers were shortened here. The full application is attached."
+            full = "\n\n".join(f"Q{n}. {q}\n{a or '-'}" for n, (q, a) in enumerate(answers, 1))
+            files = [discord.File(io.BytesIO(f"Application from {i.user} ({i.user.id})\n\n{full}".encode()),
+                                  filename=f"application-{i.user.id}.txt")]
         record = {"applicant": i.user.id, "source": panel_id, "status": "Pending", "roles": data["roles"], "text": text}
         view = panel_view(make_button("Accept", "Tick", "✅", custom_id="x:review:accept", style=discord.ButtonStyle.success),
                           make_button("Reject", "wccrossmar", "❌", custom_id="x:review:reject", style=discord.ButtonStyle.danger))
-        await post_panel(review, "review", record, simple_card("Application", text, "staff"), view)
+        await post_panel(review, "review", record, simple_card("Application", text, "staff"), view, files=files)
         await say(i, "Your application was sent.")
 
-    fields = [(f"q{n}", q if len(q) <= 45 else f"Question {n + 1}",
-               {"long": True, "max_length": 600, **({"placeholder": q[:100]} if len(q) > 45 else {})})
-              for n, q in enumerate(data["questions"])]
-    await interaction.response.send_modal(FormModal("Application", fields, submit))
+    async def failed(i, error):
+        print(f"Application form error: {error!r}")
+        try:
+            await say(i, "Something went wrong. Check my permissions and the console.")
+        except discord.HTTPException:
+            pass
+
+    questions = [q for q in data["questions"] if q][:MAX_APPLICATION_QUESTIONS]
+    await QuestionFlow("Application", questions, submit, failed, 1000).start(interaction)
 
 
 @panel_handler("review")
@@ -12249,6 +12656,7 @@ HELP_PAGES = {
         ("play", "[name, link or file]", "Music panel and play (voice chat only)"), ("skip", "", "Next song"), ("pause", "", "Pause"),
         ("resume", "", "Resume"), ("stop", "", "Stop and leave"), ("queue", "", "Show the queue"),
         ("nowplaying", "", "Current song"), ("volume", "<1-100>", "Set volume"),
+        ("tts enable", "", "Read your messages aloud in voice chat"), ("tts disable", "", "Stop reading your messages"),
         ("soundtest", "", "Test voice (admin, {prefix} only)")]),
     "Server Setup": ("\u2699\uFE0F", [
         ("setup", "", "One menu for all setup panels"), ("level", "[@user]", "Your rank"), ("level top", "", "XP leaders"),
