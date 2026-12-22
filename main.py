@@ -1,3 +1,4 @@
+
 import ast
 import asyncio
 import base64
@@ -1709,24 +1710,6 @@ async def finish_ticket(guild: discord.Guild, channel: discord.TextChannel, clos
             embed.set_footer(text=f"Ticket ID {channel.id}")
             embed.timestamp = closed_at
             embeds = [embed]
-            # a readable preview of the conversation (people only, no bot messages), inside the 6000 character embed limit
-            room = min(3500, 5600 - len(embed))
-            preview, used, shown = [], 0, 0
-            for m in msgs:
-                if m["bot"]:
-                    continue
-                line = (f"**{discord.utils.escape_markdown(m['author'])}** - <t:{m['ts']}:t>\n"
-                        f"{fit(m['content'].strip(), 280) or '*attachment*'}" + (" *(edited)*" if m["edited"] else ""))
-                if used + len(line) + 2 > room:
-                    break
-                preview.append(line)
-                used += len(line) + 2
-                shown += 1
-            if preview:
-                total_people = sum(1 for m in msgs if not m["bot"])
-                more = f"\n\n-# Showing {shown} of {total_people} messages. Open the attached transcript for everything." if shown < total_people else ""
-                embeds.append(card(title="Conversation", icon="page", color=embed_color(cfg),
-                                   description="\n\n".join(preview) + more))
             await log_channel.send(embeds=embeds, files=[transcript, transcript_html], allowed_mentions=discord.AllowedMentions.none())
         except discord.HTTPException:
             await channel.send(st("Could not save the transcript, so the ticket was kept. Check my log channel permissions."))
@@ -3755,6 +3738,8 @@ def antinuke_trusted(guild: discord.Guild, user_id: int, perm: str) -> bool:
 
 async def antinuke_log(guild: discord.Guild, text: str):
     channel = guild.get_channel(antinuke_config(guild.id).get("log") or 0)
+    if channel is None and "Could not" in text:
+        channel = guild.owner  # no log channel: send failures to the server owner's DM
     if channel:
         try:
             await channel.send(embed=log_card("Antinuke", text), allowed_mentions=NO_PINGS)
@@ -3765,6 +3750,7 @@ async def antinuke_log(guild: discord.Guild, text: str):
 async def antinuke_punish(guild: discord.Guild, user_id: int, mode: str, reason: str) -> str:
     """Ban, kick or soft ban the user. If that is not possible, take away every role I can."""
     reason = f"Antinuke: {reason}"[:500]
+    why = "they are on the ban whitelist" if mode != "kick" and ban_protected(guild.id, user_id) else ""
     try:
         if mode == "kick":
             await guild.kick(discord.Object(id=user_id), reason=reason)
@@ -3777,15 +3763,16 @@ async def antinuke_punish(guild: discord.Guild, user_id: int, mode: str, reason:
             return "Banned"
     except discord.HTTPException as error:
         print(f"Antinuke {mode} failed for {user_id}: {error}")
+        why = f"Discord said: {error.text or error.status}"
     member = guild.get_member(user_id)
     if member:
         keep = [r for r in member.roles if r.is_default() or r.managed or r >= guild.me.top_role]
         try:
             await member.edit(roles=keep, reason=reason)
-            return "Could not punish, so all their roles were removed"
+            return f"Could not {mode} ({why}), so their roles were removed"
         except discord.HTTPException as error:
             print(f"Antinuke role strip failed for {user_id}: {error}")
-    return "Could not punish. Move my role to the very top and give me Ban Members"
+    return f"Could not punish ({why or 'member not found'}). Move my role to the very top and give me Ban Members"
 
 
 async def antinuke_act(guild: discord.Guild, user_id: int, label: str, perm: str, undo=None, force_ban: bool = False):
@@ -3801,6 +3788,8 @@ async def antinuke_act(guild: discord.Guild, user_id: int, label: str, perm: str
             _antinuke_recent.pop(old, None)
     mode = "ban" if force_ban else antinuke_mode(guild.id)
     result = "Already punished a moment ago" if repeat else await antinuke_punish(guild, user_id, mode, label)
+    if result.startswith("Could not"):
+        _antinuke_recent.pop(key, None)  # it failed, so try again on their next action
     arrow, fixed = e("arr_right", "•"), ""
     if undo is not None:
         try:
@@ -4787,7 +4776,8 @@ async def set_hidden(ctx: commands.Context, hidden: bool):
     overwrite = channel.overwrites_for(ctx.guild.default_role)
     previous = overwrite.view_channel
     overwrite.view_channel = False if hidden else saved["previous"]
-    await ctx.send(st("Channel hidden from @everyone." if hidden else "Channel visible again."))
+    text = "Channel hidden from everyone." if hidden else "Channel visible to everyone again."
+    await ctx.send(embed=simple_card("Hide" if hidden else "Unhide", text, "security"), allowed_mentions=NO_PINGS)
     await channel.set_permissions(ctx.guild.default_role, overwrite=overwrite)
     if hidden:
         set_setting(ctx.guild.id, key, {"previous": previous})
