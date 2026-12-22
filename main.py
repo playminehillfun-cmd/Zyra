@@ -804,11 +804,10 @@ GREET_TEXT_KEYS = ("title", "description", "bottom", "footer")
 
 # Default "main" welcome. Edit these lines to change what a fresh server gets.
 CROWN = "<:wz_Purple_Crown:1564635720914698270>"
-MAIN_TITLE = (f"# {CROWN}  Welcome {{user}}, to AscendAS | 1.9+! {CROWN}\n\n"
-              "Hey there {username},\nWe're hyped to have you here \u2014 enjoy your stay!")
-MAIN_DESCRIPTION = f"{CROWN} allies\n{CROWN} achivements\n{CROWN} annc"
+MAIN_TITLE = "## Welcome {user} to {server}"
+MAIN_DESCRIPTION = ""
 MAIN_BOTTOM = ""
-MAIN_FOOTER = "**#{count}**"
+MAIN_FOOTER = ""
 
 # The three greeting messages: setting key -> label and default texts
 GREET_KINDS = {
@@ -6877,6 +6876,30 @@ async def find_songs(query: str) -> list:
     return []
 
 
+def short_reason(error: Exception) -> str:
+    """The error in one short line without links, safe to show in chat."""
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(error)) or type(error).__name__
+    return re.sub(r"https?://\S+", "[link]", text)[:200]
+
+
+async def soundcloud_backup(name: str) -> dict:
+    """The first of five SoundCloud results that can really be played."""
+    found = await ytdl(f"scsearch5:{name[:200]}", True)
+    last = MusicError("No playable copy was found on SoundCloud.")
+    for entry in found.get("entries") or []:
+        link = entry and (entry.get("webpage_url") or entry.get("url"))
+        if not link:
+            continue
+        try:
+            info = await ytdl(link, False)
+            if info.get("url"):
+                return info
+        except Exception as error:
+            print(f"SoundCloud result skipped: {error!r}")
+            last = error
+    raise last
+
+
 async def stream_link(song: dict) -> tuple:
     """(audio address, user agent) for a song, looked up just before it plays."""
     if not song["online"]:
@@ -6887,14 +6910,15 @@ async def stream_link(song: dict) -> tuple:
             info = info["entries"][0]
         address = info["url"]
     except Exception as error:
-        if not song.get("query"):
+        print(f"First source failed, trying SoundCloud: {error!r}")
+        name = song.get("query") or song.get("title")
+        if not name or name == "Unknown song":
             raise
-        print(f"YouTube could not play it, trying SoundCloud: {error!r}")
-        found = await ytdl(f"scsearch1:{song['query']}", False)
-        matches = [x for x in found.get("entries") or [] if x and x.get("url")]
-        if not matches:
-            raise
-        info = matches[0]
+        try:
+            info = await soundcloud_backup(name)
+        except Exception as backup_error:
+            print(f"SoundCloud backup failed: {backup_error!r}")
+            raise error
         address = info["url"]
         song.update(make_song(info))
     sent = info.get("http_headers") or {}
@@ -7089,7 +7113,7 @@ async def start_song(guild: discord.Guild, song: dict, ticket: int):
         print(f"Could not play {song['title']}: {error!r}")
         data["loading"] = False
         data["failed"] += 1
-        text = f"Could not play **{discord.utils.escape_markdown(song['title'])}**. Check the console."
+        text = f"Could not play **{discord.utils.escape_markdown(song['title'])}**.\nReason: {short_reason(error)}"
         if "not a bot" in str(error):
             text = ("YouTube is blocking this bot's host. Use the song name instead of a YouTube link, "
                     "or use a SoundCloud link.")
@@ -7483,7 +7507,7 @@ async def cmd_play(ctx: commands.Context, file: Optional[discord.Attachment] = N
         return await ctx.send(st(str(error)), ephemeral=True)
     except Exception as error:
         print(f"Music lookup failed: {error!r}")
-        return await ctx.send(st("Could not load that song. The site may be blocking the host. Check the console."),
+        return await ctx.send(st(f"Could not load that song. Reason: {short_reason(error)}"),
                               ephemeral=True)
     finally:
         data["searching"] -= 1
@@ -12411,6 +12435,19 @@ async def message_counter(message: discord.Message):
         run_sql("DELETE FROM message_days WHERE day<?", day - 30)
 
 
+def level_up_view(member: discord.Member, level: int, roles: list) -> discord.ui.LayoutView:
+    """The level up card: text on the left, the member's picture on the right."""
+    text = (f"### \U0001F3C6 Level Up!\n"
+            f"**\U0001F389 Congratulations {member.mention}! You've leveled up to Level {level}!**\n\n")
+    if roles:
+        text += f"\U0001F381 You earned {' '.join(r.mention for r in roles)}.\n"
+    text += "-# \U0001F911 Earn more XP by chatting in text channels!"
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(
+        discord.ui.Section(text, accessory=discord.ui.Thumbnail(member.display_avatar.url))))
+    return view
+
+
 @bot.listen("on_message")
 async def level_listener(message: discord.Message):
     if not message.guild or message.author.bot or not isinstance(message.author, discord.Member):
@@ -12441,8 +12478,7 @@ async def level_listener(message: discord.Message):
             await member.add_roles(*roles, reason=f"Reached level {level}")
         if cfg["announce"]:
             channel = guild.get_channel(cfg["channel"] or 0) or message.channel
-            reward = f" You earned {' '.join(r.mention for r in roles)}." if roles else ""
-            await channel.send(st(f"{member.mention} reached **level {level}**!{reward}"),
+            await channel.send(view=level_up_view(member, level, roles),
                                allowed_mentions=discord.AllowedMentions(users=[member], roles=False, everyone=False))
     except discord.HTTPException as error:
         print(f"Level up failed: {error}")
