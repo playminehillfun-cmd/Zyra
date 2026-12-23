@@ -789,6 +789,45 @@ class IconView(discord.ui.View):
 
 # ---------------- Welcome helpers ----------------
 EMBED_COLOR = NO_LINE  # colorless embeds (no visible line)
+
+# ---------------- Every plain text reply is sent as a card ----------------
+def card_args(content, kwargs: dict, pings_matter: bool = False) -> tuple:
+    """Moves plain text into an embed. Lone links stay text so Discord can preview them."""
+    if not isinstance(content, str) or not content.strip():
+        return content, kwargs
+    if any(kwargs.get(k) for k in ("embed", "embeds", "poll", "stickers")):
+        return content, kwargs
+    if isinstance(kwargs.get("view"), discord.ui.LayoutView) or re.fullmatch(r"<?https?://\S+>?", content.strip()):
+        return content, kwargs
+    if pings_matter and re.search(r"<@|@everyone|@here", content):
+        return content, kwargs  # a mention inside a card would not notify anyone
+    kwargs["embed"] = discord.Embed(description=content[:4096], color=EMBED_COLOR)
+    return None, kwargs
+
+
+def cards_only(owner, name: str, pings_matter: bool = False, edit: bool = False, only=None):
+    original = getattr(owner, name)
+
+    async def wrapper(self, *args, **kwargs):
+        if only is not None and not only(self):
+            return await original(self, *args, **kwargs)
+        if args and not edit:
+            kwargs["content"], args = args[0], args[1:]
+        content = kwargs.get("content")
+        new_content, kwargs = card_args(content, kwargs, pings_matter)
+        if "content" in kwargs or new_content is not content:
+            kwargs["content"] = new_content
+        return await original(self, *args, **kwargs)
+
+    setattr(owner, name, wrapper)
+
+
+cards_only(discord.abc.Messageable, "send", pings_matter=True)
+cards_only(discord.InteractionResponse, "send_message")
+cards_only(discord.InteractionResponse, "edit_message", edit=True)
+cards_only(discord.Interaction, "edit_original_response", edit=True)
+cards_only(discord.Message, "edit", edit=True)
+cards_only(discord.Webhook, "send", only=lambda hook: hook.type is discord.WebhookType.application)
 # ---------------- Greeting messages (welcome / leave / boost) ----------------
 # Layout "main" is a Components V2 card, the same look as a modern bot welcome:
 #   card: [ title (+ thumbnail) ] --- [ description ] --- [ bottom ] [ footer ]
@@ -11166,12 +11205,9 @@ def trigger_key(phrase: str) -> str:
     return " ".join(phrase.lower().split())
 
 
-def trigger_matches(content: str, phrase: str, mode: str) -> bool:
-    text = trigger_key(content)
-    if mode == "exact":
-        return text == phrase
-    start = "^" if mode == "startswith" else r"(?<!\w)"
-    return re.search(rf"{start}{re.escape(phrase)}(?!\w)", text) is not None
+def trigger_matches(content: str, phrase: str, mode: str = "exact") -> bool:
+    """Only the exact word or phrase, in capitals or small letters: ip and IP match, ips does not."""
+    return trigger_key(content) == phrase
 
 
 def find_trigger(guild_id: int, content: str) -> Optional[tuple]:
@@ -11199,7 +11235,9 @@ async def trigger_listener(message: discord.Message):
         return
     trigger_last[key] = now
     try:
-        await message.channel.send(embed=discord.Embed(description=fill(response, message.author)[:3500]),
+        reply = discord.Embed(description=fill(response, message.author)[:3500], color=EMBED_COLOR)
+        reply.set_thumbnail(url=message.author.display_avatar.url)
+        await message.channel.send(embed=reply,
                                    allowed_mentions=discord.AllowedMentions(users=[message.author], everyone=False, roles=False))
     except discord.HTTPException as error:
         print(f"Trigger reply failed: {error}")
@@ -11247,7 +11285,7 @@ async def trigger_add(ctx: commands.Context, *, setup: str):
         return await ctx.send(st("That trigger already exists. Use trigger edit."), ephemeral=True)
     if run_sql("SELECT COUNT(*) FROM triggers WHERE guild_id=?", ctx.guild.id)[0][0] >= MAX_TRIGGERS:
         return await ctx.send(st(f"This server already has {MAX_TRIGGERS} triggers."), ephemeral=True)
-    run_sql("INSERT INTO triggers VALUES (?, ?, ?, 'contains', 1, 0, ?)", ctx.guild.id, phrase,
+    run_sql("INSERT INTO triggers VALUES (?, ?, ?, 'exact', 1, 0, ?)", ctx.guild.id, phrase,
             format_text(response.strip(), ctx.guild), ctx.author.id)
     await ctx.send(st(f"Trigger **{phrase}** added."), allowed_mentions=NO_PINGS)
 
@@ -11290,20 +11328,6 @@ async def trigger_info(ctx: commands.Context, *, phrase: str):
                        allowed_mentions=NO_PINGS)
 
 
-@trigger_group.command(name="mode", description="Choose how a trigger matches messages")
-@app_commands.describe(mode="contains, exact or startswith")
-@app_commands.choices(mode=[app_commands.Choice(name=m, value=m) for m in TRIGGER_MODES])
-@ai_admin
-async def trigger_mode(ctx: commands.Context, mode: str, *, phrase: str):
-    mode = mode.lower()
-    if mode not in TRIGGER_MODES:
-        return await ctx.send(st("Choose contains, exact or startswith."), ephemeral=True)
-    row = await trigger_row(ctx, phrase)
-    if row:
-        run_sql("UPDATE triggers SET mode=? WHERE guild_id=? AND phrase=?", mode, ctx.guild.id, row[0])
-        await ctx.send(st(f"Trigger **{row[0]}** now uses **{mode}** matching."), allowed_mentions=NO_PINGS)
-
-
 @trigger_group.command(name="toggle", description="Turn a trigger on or off")
 @ai_admin
 async def trigger_toggle(ctx: commands.Context, *, phrase: str):
@@ -11311,6 +11335,49 @@ async def trigger_toggle(ctx: commands.Context, *, phrase: str):
     if row:
         run_sql("UPDATE triggers SET enabled=? WHERE guild_id=? AND phrase=?", 0 if row[3] else 1, ctx.guild.id, row[0])
         await ctx.send(st(f"Trigger **{row[0]}** is now **{'off' if row[3] else 'on'}**."), allowed_mentions=NO_PINGS)
+
+
+class TriggerSelectView(IconView):
+    """Menus listing every trigger: ticked ones are on."""
+
+    def __init__(self, owner_id: int, guild_id: int):
+        super().__init__(timeout=300)
+        self.owner_id, self.guild_id = owner_id, guild_id
+        self.build()
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return interaction.user.id == self.owner_id
+
+    def build(self):
+        self.clear_items()
+        rows = run_sql("SELECT phrase, enabled FROM triggers WHERE guild_id=? ORDER BY phrase", self.guild_id)
+        for page in range(0, min(len(rows), 125), 25):
+            self.add_menu(rows[page:page + 25], page // 25)
+
+    def add_menu(self, rows: list, number: int):
+        menu = discord.ui.Select(placeholder=f"Choose the triggers that are on ({number + 1})", min_values=0,
+                                 max_values=len(rows), row=number,
+                                 options=[discord.SelectOption(label=p[:100], value=str(i), default=bool(on))
+                                          for i, (p, on) in enumerate(rows)])
+
+        async def pick(interaction: discord.Interaction):
+            for i, (phrase, _) in enumerate(rows):
+                run_sql("UPDATE triggers SET enabled=? WHERE guild_id=? AND phrase=?",
+                        1 if str(i) in menu.values else 0, self.guild_id, phrase)
+            self.build()
+            await interaction.response.edit_message(embed=trigger_list_embed(self.guild_id), view=self)
+
+        menu.callback = pick
+        self.add_item(menu)
+
+
+@trigger_group.command(name="select", description="Pick which triggers are on")
+@ai_admin
+async def trigger_select(ctx: commands.Context):
+    view = TriggerSelectView(ctx.author.id, ctx.guild.id)
+    if not view.children:
+        return await ctx.send(st("No triggers yet. Use trigger add."), ephemeral=True)
+    await ctx.send(embed=trigger_list_embed(ctx.guild.id), view=view, allowed_mentions=NO_PINGS)
 
 
 @trigger_group.command(name="clear", description="Delete all triggers")
@@ -13250,7 +13317,7 @@ HELP_PAGES = {
     "Triggers": ("\u26A1", [
         ("trigger", "", "List triggers"), ("trigger add", "<trigger> | <response>", "Add auto reply (sent as a card)"),
         ("trigger edit", "<trigger> | <response>", "Change reply"), ("trigger remove", "<phrase>", "Delete"),
-        ("trigger info", "<phrase>", "Details"), ("trigger mode", "<contains|exact|startswith> <phrase>", "Matching"),
+        ("trigger info", "<phrase>", "Details"), ("trigger select", "", "Pick which triggers are on"),
         ("trigger toggle", "<phrase>", "On or off"), ("trigger clear", "", "Delete all")]),
     "Tools": ("\U0001F9F0", [
         ("afk", "[reason]", "Set away status"), ("calc", "<sum>", "Calculator"), ("timestamp", "<10m|2h|3d>", "Discord time"),
@@ -13328,7 +13395,7 @@ HELP_ICONS = {
         ("robbing", "security"))},
     "eco": "white_time", "quest": "page", "quest weekly": "page", "quest achievements": "crown", "quest claim": "giftbox",
     "quest reroll": "transfer", "quest top": "crown", "trigger": "page", "trigger add": "limit", "trigger edit": "rename",
-    "trigger remove": "white_trash", "trigger info": "page", "trigger mode": "gears", "trigger toggle": "Enabled",
+    "trigger remove": "white_trash", "trigger info": "page", "trigger select": "gears", "trigger toggle": "Enabled",
     "trigger clear": "white_trash", "afk": "white_time", "calc": "developer", "timestamp": "white_time",
     "firstmessage": "page", "channelinfo": "page", "botinfo": "automod",
     "user info": "profile", "setup": "gears", "level": "crown", "level top": "crown", "level panel": "gears",
@@ -13735,7 +13802,7 @@ class HelpPanelView(discord.ui.View):
         await say(interaction, "Something went wrong. Run help again.")
 
 
-class HelpView(discord.ui.View):
+class HelpView(discord.ui.LayoutView):
     """The help message: a module menu and a row of buttons. Picking a module opens a private panel."""
 
     def __init__(self, user, prefix: str, page: str = ALL_PAGE, search: Optional[str] = None):
@@ -13754,33 +13821,60 @@ class HelpView(discord.ui.View):
     def embed(self) -> discord.Embed:
         return help_page_embed(self.user, self.prefix, self.mods, self.mode, self.idx, self.search)
 
-    def select_options(self) -> list:
+    def shelves(self) -> list:
+        """[(heading, [module numbers])] in the order of HELP_SHELVES."""
+        left = {m["name"]: i for i, m in enumerate(self.mods)}
+        out = [(title, [left.pop(n) for n in names if n in left]) for title, names in HELP_SHELVES]
+        out.append(("Everything else", list(left.values())))
+        return [(title, found) for title, found in out if found]
+
+    def add_shelf(self, box: discord.ui.Container, number: int, title: str, found: list):
+        chips = "  \u2022  ".join(f"{mod_icon(self.mods[i])} {self.mods[i]['name']}".strip() for i in found)
+        box.add_item(discord.ui.Separator())
+        box.add_item(discord.ui.TextDisplay(f"**{title}**\n{chips}"))
         options = []
-        for i, m in enumerate(self.mods[:25]):
-            mark = mod_mark(m)
-            emoji = discord.PartialEmoji.from_str(mark) if mark else None
-            options.append(discord.SelectOption(label=m["name"], value=str(i), description=m["line"][:100], emoji=emoji))
-        return options
+        for i in found[:25]:
+            mark = mod_mark(self.mods[i])
+            options.append(discord.SelectOption(label=self.mods[i]["name"], value=str(i), description=self.mods[i]["line"][:100],
+                                                emoji=discord.PartialEmoji.from_str(mark) if mark else None))
+        pick = discord.ui.Select(placeholder=title, options=options, custom_id=f"help_shelf_{number}")
+
+        async def chosen(interaction: discord.Interaction):
+            await self.on_pick(interaction, int(pick.values[0]))
+
+        pick.callback = chosen
+        box.add_item(discord.ui.ActionRow(pick))
 
     def build(self):
         self.clear_items()
-        pick = discord.ui.Select(placeholder="Choose a module", options=self.select_options(), row=0)
-        pick.callback = self.on_pick
-        self.add_item(pick)
+        box = discord.ui.Container()
+        if self.mode == "home":
+            p = self.prefix
+            top = (f"## Hey, I am {BOT_NAME}\nHi {self.user.display_name}, pull up a chair.\n"
+                   f"I know **{total_commands()}** commands. Start any of them with `{p}` or `/`.")
+            avatar = bot.user.display_avatar.url if bot.user else self.user.display_avatar.url
+            box.add_item(discord.ui.Section(top, accessory=discord.ui.Thumbnail(avatar)))
+        else:
+            box.add_item(discord.ui.TextDisplay(self.embed().description))
+        for number, (title, found) in enumerate(self.shelves()):
+            self.add_shelf(box, number, title, found)
 
-        def add(label, name, callback, row=1):  # text only, no icon
-            button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary, row=row)
+        row = discord.ui.ActionRow()
+
+        def add(label, callback):  # text only, no icon
+            button = discord.ui.Button(label=label, style=discord.ButtonStyle.secondary)
             button.callback = callback
-            self.add_item(button)
+            row.add_item(button)
 
-        add("Home", "home", self.on_home)
-        add("Commands", "list", self.on_list)
-        invite = help_invite_url()
-        if invite:
-            add("Invite", "invite", self.on_invite)
+        add("Home", self.on_home)
+        add("Commands", self.on_list)
+        if help_invite_url():
+            add("Invite", self.on_invite)
         if SUPPORT_URL:
-            add("Support", "support", self.on_support)
-        add("Search", "search", self.on_search)
+            add("Support", self.on_support)
+        add("Search", self.on_search)
+        box.add_item(row)
+        self.add_item(box)
 
     async def on_invite(self, interaction: discord.Interaction):
         await interaction.response.send_message(help_invite_url(), ephemeral=True)
@@ -13791,8 +13885,7 @@ class HelpView(discord.ui.View):
     async def private(self, interaction: discord.Interaction, panel: HelpPanelView):
         await interaction.response.send_message(embed=panel.embed(), view=panel, ephemeral=True, allowed_mentions=NO_PINGS)
 
-    async def on_pick(self, interaction: discord.Interaction):
-        idx = int(interaction.data["values"][0])
+    async def on_pick(self, interaction: discord.Interaction, idx: int):
         await self.private(interaction, HelpPanelView(interaction.user, self.prefix, self.mods, "module", idx))
         try:  # draw the menu again so the same module can be picked twice
             self.build()
@@ -13804,7 +13897,7 @@ class HelpView(discord.ui.View):
         self.mode = "home"
         if interaction.user.id == self.user.id:
             self.build()
-            return await interaction.response.edit_message(embed=self.embed(), view=self)
+            return await interaction.response.edit_message(view=self)
         await self.private(interaction, HelpPanelView(interaction.user, self.prefix, self.mods, "home"))
 
     async def on_list(self, interaction: discord.Interaction):
@@ -13816,8 +13909,8 @@ class HelpView(discord.ui.View):
         await interaction.response.send_modal(FormModal("Search Commands", [("q", "Command or word", {"max_length": 40, "placeholder": "embed, ban, level..."})], submit))
 
     async def on_timeout(self) -> None:
-        for item in self.children:
-            if not getattr(item, "url", None):
+        for item in self.walk_children():
+            if isinstance(item, (discord.ui.Button, discord.ui.Select)) and not getattr(item, "url", None):
                 item.disabled = True
 
     async def on_error(self, interaction: discord.Interaction, error: Exception, item):
@@ -13835,7 +13928,7 @@ async def help_command(ctx: commands.Context, *, query: Optional[str] = None):
         page = next((n for n in [*HELP_PAGES, *(m[0] for m in HELP_MODULES)] if n.lower() == low), ALL_PAGE)
         search = None if page != ALL_PAGE else low
     view = HelpView(ctx.author, p, page, search)
-    await ctx.send(embed=view.embed(), view=view, allowed_mentions=NO_PINGS)
+    await ctx.send(view=view, allowed_mentions=NO_PINGS)
 
 
 @help_command.autocomplete("query")
