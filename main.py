@@ -1,4 +1,3 @@
-
 import ast
 import asyncio
 import base64
@@ -783,7 +782,7 @@ class IconView(discord.ui.View):
         print(f"Menu error in {type(self).__name__}:")
         traceback.print_exception(type(error), error, error.__traceback__)
         try:
-            await say(interaction, "Something went wrong. Check my permissions and the console.")
+            await say(interaction, f"Something went wrong: {type(error).__name__}: {short_reason(error)}")
         except discord.HTTPException:
             pass
 
@@ -2195,8 +2194,9 @@ async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     elif isinstance(error, (commands.MissingRequiredArgument, commands.BadArgument)):
         text = f"Usage: `{ctx.clean_prefix}{ctx.command.qualified_name} {ctx.command.signature}`"
     else:
-        print(f"Command error: {error!r}")
-        text = "Something went wrong. Check my permissions and the console."
+        cause = getattr(error, "original", error)
+        traceback.print_exception(type(cause), cause, cause.__traceback__)
+        text = f"Something went wrong: {type(cause).__name__}: {short_reason(cause)}"
     try:
         await ctx.send(st(text), ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
     except discord.HTTPException:
@@ -5593,8 +5593,26 @@ async def open_form(ctx: commands.Context, factory, label: str = "Open Form"):
     view.message = await ctx.send(st("Press the button to open the form."), view=view)
 
 
+async def send_typed(ctx: commands.Context, word: str, view: discord.ui.View, embed: discord.Embed):
+    """Types a word, erases it, types another, then turns into the menu."""
+    def frame(text: str) -> discord.Embed:
+        return discord.Embed(description=f"## {text}\u258C", color=embed.color)
+
+    first, second = word.upper()[:30], "OPENING MENU"
+    message = await ctx.send(embed=frame(first[:len(first) // 2]), allowed_mentions=NO_PINGS)
+    try:
+        for text in (first, first[:2], second):
+            await asyncio.sleep(0.7)
+            await message.edit(embed=frame(text))
+        await asyncio.sleep(0.7)
+    except discord.HTTPException:
+        pass  # the animation is only decoration: still show the menu
+    await message.edit(embed=embed, view=view)
+    return message
+
+
 async def send_menu(ctx: commands.Context, view: OwnerView, embed: discord.Embed):
-    view.message = await ctx.send(embed=embed, view=view, allowed_mentions=NO_PINGS)
+    view.message = await send_typed(ctx, ctx.command.qualified_name if ctx.command else BOT_NAME, view, embed)
 
 
 def simple_card(title: str, text: str, icon: str, ui: bool = False, plain: bool = False) -> discord.Embed:
@@ -13567,15 +13585,13 @@ def mod_sections(mod: dict) -> list:
 
 def mod_text(mod: dict, prefix: str, mods: list, bot_user) -> str:
     total = len({x[0] for _, x in mod["entries"]})
-    lines = [f"{mod['line']}.", f"**{total}** commands · prefix `{prefix}`"]
+    lines = [f"-# {mod['line']}", f"`{total}` commands  \u2502  prefix `{prefix}`"]
+    for title, names in mod_sections(mod):
+        lines.append(f"\n**{title.upper()}**\n> " + " \u00B7 ".join(f"`{n}`" for n in names))
+    lines.append(f"\n-# {prefix}help <command> to search  \u2022  slash commands work too")
     links = help_links(bot_user)
     if links:
         lines.append(links)
-    every = [n for _, names in mod_sections(mod) for n in names]
-    marks = dict(zip(every, command_marks(every)))
-    for title, names in mod_sections(mod):
-        lines.append(f"\n**{title}**\n" + "  ".join(f"{marks[n]} `{n}`" for n in names))
-    lines.append(f"\n-# Use `{prefix}help <command>` to search · all commands also work with /")
     return fit("\n".join(lines), 3900)
 
 
@@ -13598,13 +13614,15 @@ def help_links(bot_user=None) -> str:
 
 
 def help_home(prefix: str, mods: list, requester) -> str:
-    lines = [HELP_TAGLINE, "", f"My Prefix is `{prefix}`", f"Total Commands: `{total_commands()}`", "",
-             "**Choose a Specific Module of your Desire**"]
+    lines = [f"-# {HELP_TAGLINE}", "",
+             f"> **Prefix**  `{prefix}`", f"> **Commands**  `{total_commands()}`", f"> **Modules**  `{len(mods)}`", "",
+             "**MODULES**"]
     lines += [f"{mod_icon(m)} **{m['name']}**".strip() for m in mods]
+    lines += ["", "-# Pick a module from the menu below"]
     links = help_links()
     if links:
-        lines += ["", "**Links**", links]
-    return "\n".join(lines).strip()[:3900]
+        lines.append(links)
+    return "\n".join(lines)[:3900]
 
 
 def help_command_list(prefix: str, mods: list, requester) -> str:
@@ -13642,7 +13660,7 @@ def help_page_embed(user, prefix: str, mods: list, mode: str, idx: int = 0, sear
         author = f"{name} \u2022 Search"
         body = f"## Search: {discord.utils.escape_markdown((search or '')[:40])}\n" + help_search(search or "", prefix)
     else:
-        body = f"## Hey, I am {BOT_NAME}\n" + help_home(prefix, mods, user)
+        body = f"## {BOT_NAME.upper()}\n" + help_home(prefix, mods, user)
     em = discord.Embed(description=body[:4000], color=color)
     if author:
         em.set_author(name=author, icon_url=bot_avatar)
@@ -13802,7 +13820,7 @@ async def help_command(ctx: commands.Context, *, query: Optional[str] = None):
         page = next((n for n in [*HELP_PAGES, *(m[0] for m in HELP_MODULES)] if n.lower() == low), ALL_PAGE)
         search = None if page != ALL_PAGE else low
     view = HelpView(ctx.author, p, page, search)
-    await ctx.send(embed=view.embed(), view=view, allowed_mentions=NO_PINGS)
+    await send_typed(ctx, BOT_NAME, view, view.embed())
 
 
 @help_command.autocomplete("query")
@@ -14590,9 +14608,11 @@ class TemplateLoadView(IconView):
         try:
             stats = await apply_template(interaction.guild, self.template, options, self.channel_id)
         except Exception as error:
-            return await interaction.followup.send(st(f"Template load stopped: {error}"), ephemeral=True)
-        await interaction.followup.send(embed=simple_card("Template Loaded", template_summary(self.template, options, stats), "Tick"),
-                                        allowed_mentions=NO_PINGS)
+            traceback.print_exc()
+            return await interaction.channel.send(st(f"Template load stopped: {short_reason(error)}"), allowed_mentions=NO_PINGS)
+        # a normal message: the menu's own reply link stops working after 15 minutes
+        await interaction.channel.send(embed=simple_card("Template Loaded", template_summary(self.template, options, stats), "Tick"),
+                                       allowed_mentions=NO_PINGS)
 
 
 @bot.hybrid_group(name="template", description="Server templates", invoke_without_command=True)
@@ -14614,6 +14634,9 @@ async def template_load(ctx: commands.Context, id: str):
         template = await bot.fetch_template(id.strip().rstrip("/").split("/")[-1])
     except discord.HTTPException:
         return await tell(ctx, "I could not find that template. Check the code or link.")
+    except Exception as error:
+        traceback.print_exc()
+        return await tell(ctx, f"I could not read that template: {type(error).__name__}: {short_reason(error)}")
     view = TemplateLoadView(ctx.author.id, template, ctx.channel.id)
     await ctx.send(embed=view.embed(), view=view, ephemeral=True, allowed_mentions=NO_PINGS)
 
