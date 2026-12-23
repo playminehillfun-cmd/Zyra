@@ -13585,13 +13585,15 @@ def mod_sections(mod: dict) -> list:
 
 def mod_text(mod: dict, prefix: str, mods: list, bot_user) -> str:
     total = len({x[0] for _, x in mod["entries"]})
-    lines = [f"-# {mod['line']}", f"`{total}` commands  \u2502  prefix `{prefix}`"]
-    for title, names in mod_sections(mod):
-        lines.append(f"\n**{title.upper()}**\n> " + " \u00B7 ".join(f"`{n}`" for n in names))
-    lines.append(f"\n-# {prefix}help <command> to search  \u2022  slash commands work too")
+    lines = [f"{mod['line']}.", f"**{total}** commands · prefix `{prefix}`"]
     links = help_links(bot_user)
     if links:
         lines.append(links)
+    every = [n for _, names in mod_sections(mod) for n in names]
+    marks = dict(zip(every, command_marks(every)))
+    for title, names in mod_sections(mod):
+        lines.append(f"\n**{title}**\n" + "  ".join(f"{marks[n]} `{n}`" for n in names))
+    lines.append(f"\n-# Use `{prefix}help <command>` to search · all commands also work with /")
     return fit("\n".join(lines), 3900)
 
 
@@ -13613,12 +13615,25 @@ def help_links(bot_user=None) -> str:
     return " | ".join(parts)
 
 
+HELP_SHELVES = (  # heading, the modules under it
+    ("When trouble shows up", ("Antinuke", "Moderation", "Mod Tools")),
+    ("For hanging out", ("Music", "Fun", "Economy", "Community")),
+    ("Running the place", ("Tickets", "Greet", "Auto Roles", "Automations", "Panels & Voice", "Recruiting")),
+    ("Under the hood", ("Server", "General", "Tools", "Owner")),
+)
+
+
 def help_home(prefix: str, mods: list, requester) -> str:
-    lines = [f"-# {HELP_TAGLINE}", "",
-             f"> **Prefix**  `{prefix}`", f"> **Commands**  `{total_commands()}`", f"> **Modules**  `{len(mods)}`", "",
-             "**MODULES**"]
-    lines += [f"{mod_icon(m)} **{m['name']}**".strip() for m in mods]
-    lines += ["", "-# Pick a module from the menu below"]
+    lines = [f"Hi {requester.display_name}, pull up a chair.",
+             f"I know **{total_commands()}** commands. Start any of them with `{prefix}` or `/`."]
+    left = {m["name"]: m for m in mods}
+    shelves = [(title, [left.pop(n) for n in names if n in left]) for title, names in HELP_SHELVES]
+    shelves.append(("Everything else", list(left.values())))
+    for title, found in shelves:
+        if found:
+            chips = "  \u2022  ".join(f"{mod_icon(m)} {m['name']}".strip() for m in found)
+            lines.append(f"\n**{title}**\n{chips}")
+    lines.append(f"\n-# Lost? Pick a shelf item below, or try {prefix}help ban")
     links = help_links()
     if links:
         lines.append(links)
@@ -13660,7 +13675,7 @@ def help_page_embed(user, prefix: str, mods: list, mode: str, idx: int = 0, sear
         author = f"{name} \u2022 Search"
         body = f"## Search: {discord.utils.escape_markdown((search or '')[:40])}\n" + help_search(search or "", prefix)
     else:
-        body = f"## {BOT_NAME.upper()}\n" + help_home(prefix, mods, user)
+        body = f"## Hey, I am {BOT_NAME}\n" + help_home(prefix, mods, user)
     em = discord.Embed(description=body[:4000], color=color)
     if author:
         em.set_author(name=author, icon_url=bot_avatar)
@@ -13820,7 +13835,7 @@ async def help_command(ctx: commands.Context, *, query: Optional[str] = None):
         page = next((n for n in [*HELP_PAGES, *(m[0] for m in HELP_MODULES)] if n.lower() == low), ALL_PAGE)
         search = None if page != ALL_PAGE else low
     view = HelpView(ctx.author, p, page, search)
-    await send_typed(ctx, BOT_NAME, view, view.embed())
+    await ctx.send(embed=view.embed(), view=view, allowed_mentions=NO_PINGS)
 
 
 @help_command.autocomplete("query")
@@ -14368,6 +14383,48 @@ TEMPLATE_OPTIONS = (  # key, menu label, menu description
 )
 
 
+class TemplateItem:
+    """A role or channel read from a template. Hashable by identity."""
+
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+
+def parse_template(data: dict) -> TemplateItem:
+    """Reads Discord's raw template data. discord.py's own reader crashes on empty (null) fields."""
+    guild = data.get("serialized_source_guild") or {}
+    roles = [TemplateItem(id=int(r.get("id") or 0), name=r.get("name") or "role", position=i,
+                          permissions=discord.Permissions(int(r.get("permissions") or 0)),
+                          colour=discord.Colour(int(r.get("color") or (r.get("colors") or {}).get("primary_color") or 0)),
+                          hoist=bool(r.get("hoist")), mentionable=bool(r.get("mentionable")))
+             for i, r in enumerate(guild.get("roles") or [])]
+    by_id = {r.id: r for r in roles}
+    categories, texts, voices = [], [], []
+    for index, c in enumerate(guild.get("channels") or []):
+        overwrites = {}
+        for o in c.get("permission_overwrites") or []:
+            role = by_id.get(int(o.get("id") or 0))
+            if role is not None:
+                overwrites[role] = discord.PermissionOverwrite.from_pair(
+                    discord.Permissions(int(o.get("allow") or 0)), discord.Permissions(int(o.get("deny") or 0)))
+        kind = c.get("type") or 0
+        channel = TemplateItem(id=c.get("id"), name=c.get("name") or "channel", topic=c.get("topic"),
+                               position=c.get("position") if c.get("position") is not None else index,
+                               category_id=c.get("parent_id"), nsfw=bool(c.get("nsfw")),
+                               user_limit=c.get("user_limit") or 0, overwrites=overwrites,
+                               is_voice=kind in (2, 13))
+        (categories if kind == 4 else voices if channel.is_voice else texts).append(channel)
+    rules_id = guild.get("rules_channel_id")
+    source = TemplateItem(
+        roles=roles, categories=categories, text_channels=texts, voice_channels=voices,
+        default_role=by_id.get(0),
+        rules_channel=next((c for c in texts if rules_id is not None and c.id == rules_id), None),
+        verification_level=discord.VerificationLevel(guild.get("verification_level") or 0),
+        explicit_content_filter=discord.ContentFilter(guild.get("explicit_content_filter") or 0),
+        default_notifications=discord.NotificationLevel(guild.get("default_message_notifications") or 0))
+    return TemplateItem(name=data.get("name") or "Template", source_guild=source)
+
+
 def template_everyone(src):
     """The @everyone role of a template's source server, or None."""
     role = getattr(src, "default_role", None)
@@ -14459,7 +14516,7 @@ async def apply_template(guild: discord.Guild, template: discord.Template, optio
         for channel in sorted(list(src.text_channels) + list(src.voice_channels), key=lambda c: c.position):
             parent = categories.get(getattr(channel, "category_id", None))
             try:
-                if isinstance(channel, discord.TextChannel):
+                if not channel.is_voice:
                     made[channel.id] = await guild.create_text_channel(channel.name[:100], category=parent, topic=channel.topic,
                                                                        nsfw=channel.nsfw, overwrites=overwrites_of(channel),
                                                                        reason="Template load")
@@ -14631,7 +14688,7 @@ async def template_load(ctx: commands.Context, id: str):
     if not (me.manage_roles and me.manage_channels):
         return await tell(ctx, "I need the Manage Roles and Manage Channels permissions.")
     try:
-        template = await bot.fetch_template(id.strip().rstrip("/").split("/")[-1])
+        template = parse_template(await bot.http.get_template(id.strip().rstrip("/").split("/")[-1]))
     except discord.HTTPException:
         return await tell(ctx, "I could not find that template. Check the code or link.")
     except Exception as error:
