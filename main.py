@@ -2309,6 +2309,8 @@ bot = MyBot()
 async def on_command_error(ctx: commands.Context, error: commands.CommandError):
     if ctx.prefix == "" and isinstance(error, (commands.UserInputError, commands.CheckFailure)):
         return  # no-prefix chat that was not really a command: stay quiet
+    if isinstance(error, RecruitingDisabled):
+        return await ctx.send(st(RECRUIT_OFF_TEXT), ephemeral=True)
     if isinstance(error, commands.NoPrivateMessage) and ctx.interaction:
         return await ctx.send(st("Use this command in a server."), ephemeral=True)
     if isinstance(error, commands.CommandOnCooldown) and ctx.interaction:
@@ -3109,6 +3111,62 @@ async def recruiter(ctx: commands.Context, *, role: discord.Role):
 
 recruit_lock = asyncio.Lock()
 
+# /recruiting disable and enable: main bot owner or this server's owner only
+RECRUIT_COMMANDS = {"recruit", "unrecruit", "recruitboard", "recruitset", "recruiter", "recruiting"}
+RECRUIT_SETTINGS = ("recruiter_role", "recruit_tag", "recruit_role", "recruiting")
+RECRUIT_OFF_TEXT = "Recruiting is disabled in this server."
+
+
+class RecruitingDisabled(commands.CheckFailure):
+    pass
+
+
+def recruiting_off(guild) -> bool:
+    return bool(guild) and bool(get_setting(guild.id, "recruiting_disabled"))
+
+
+@bot.check
+async def block_disabled_recruiting(ctx: commands.Context) -> bool:
+    if ctx.command and ctx.command.qualified_name in RECRUIT_COMMANDS and recruiting_off(ctx.guild):
+        raise RecruitingDisabled()
+    return True
+
+
+def can_toggle_recruiting(ctx: commands.Context) -> bool:
+    return ctx.author.id in MAIN_OWNER_IDS or ctx.author.id == ctx.guild.owner_id
+
+
+@bot.hybrid_group(name="recruiting", description="Turn recruiting off or on in this server",
+                  invoke_without_command=True)
+@commands.guild_only()
+@app_commands.guild_only()
+async def recruiting_group(ctx: commands.Context):
+    # prefix only: !recruiting still opens the setup menu, as before
+    if not ctx.author.guild_permissions.manage_guild:
+        raise commands.MissingPermissions(["manage_guild"])
+    await recruitset.callback(ctx)
+
+
+@recruiting_group.command(name="disable", description="Disable recruiting and remove its setup")
+@commands.guild_only()
+async def recruiting_disable(ctx: commands.Context):
+    if not can_toggle_recruiting(ctx):
+        return await ctx.send(st("Only the main owner can do this."), ephemeral=True)
+    set_setting(ctx.guild.id, "recruiting_disabled", {"value": True})
+    for key in RECRUIT_SETTINGS:
+        delete_setting(ctx.guild.id, key)
+    await ctx.send(st("Recruiting is now disabled and its setup was removed."), ephemeral=True)
+
+
+@recruiting_group.command(name="enable", description="Turn recruiting back on")
+@commands.guild_only()
+async def recruiting_enable(ctx: commands.Context):
+    if not can_toggle_recruiting(ctx):
+        return await ctx.send(st("Only the main owner can do this."), ephemeral=True)
+    delete_setting(ctx.guild.id, "recruiting_disabled")
+    await ctx.send(st("Recruiting is enabled again. Set it up with `recruitset`, `recruiter` and `recruit`."),
+                   ephemeral=True)
+
 
 def has_tag(name: str, tag: str) -> bool:
     return tag.casefold() in name.casefold()
@@ -3288,6 +3346,12 @@ class RecruitingSetupView(SetupView):
         self.cfg = {"channel": None, "msg": DEFAULT_RECRUIT_MSG, "gif": None, "thumbnail": None}
         self.cfg.update(old or {})
 
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if recruiting_off(interaction.guild):
+            await interaction.response.send_message(st(RECRUIT_OFF_TEXT), ephemeral=True)
+            return False
+        return await super().interaction_check(interaction)
+
     def embeds(self, member: discord.Member) -> list:
         channel = f"<#{self.cfg['channel']}>" if self.cfg["channel"] else "Not selected"
         info = card(title="Recruiting Setup",
@@ -3325,7 +3389,7 @@ class RecruitingSetupView(SetupView):
         await interaction.response.edit_message(content=st(ic(f"✅ Recruiting message saved for {channel.mention}.")), view=None)
 
 
-@admin_command("recruitset", "Open the recruit message setup menu", aliases=["recruiting"])
+@admin_command("recruitset", "Open the recruit message setup menu")
 async def recruitset(ctx: commands.Context):
     view = RecruitingSetupView(ctx.author.id, get_setting(ctx.guild.id, "recruiting"))
     view.message = await ctx.send(embeds=view.embeds(ctx.author), view=view, allowed_mentions=NO_PINGS)
@@ -3460,6 +3524,8 @@ class RecruitBoardView(discord.ui.View):
 
     def make_callback(self, key: str):
         async def callback(interaction: discord.Interaction):
+            if recruiting_off(interaction.guild):
+                return await interaction.response.send_message(st(RECRUIT_OFF_TEXT), ephemeral=True)
             if interaction.user.id != self.owner_id:
                 return await interaction.response.send_message(st("Run `/recruitboard` yourself to use these buttons."), ephemeral=True)
             self.period = key
@@ -8256,14 +8322,18 @@ def dashboard_embed(guild: discord.Guild, page: str) -> discord.Embed:
                   ("Recruit message", "recruiting", "recruitset"), ("Announcements", "announce", "announceset"),
                   ("Role logs", "role_logs", "rolelogs"), ("Report and suggestions", "inbox", "settings"),
                   ("Server logs", "server_logs", "logs-config"), ("Automod", "automod", "automod-setup")]
+        if recruiting_off(guild):
+            checks = [c for c in checks if c[1] != "recruiting"]
         text = "\n".join(f"{e('Tick' if get_setting(guild.id, key) else 'disabled')} **{label}** | `{command}`"
                          for label, key, command in checks) + "\n\nA tick means settings are saved."
     elif page == "stats":
         def count(table):
             return run_sql(f"SELECT COUNT(*) FROM {table} WHERE guild_id=?", guild.id)[0][0]
-        text = (f"{e('ticket')} **Tickets:** {count('tickets')}\n{e('friends')} **Recruits:** {count('recruits')}\n"
+        text = (f"{e('ticket')} **Tickets:** {count('tickets')}\n"
                 f"{e('page')} **Tags:** {count('tags')}\n{e('Warning')} **Warnings:** {count('warnings')}\n"
                 f"{e('giftbox')} **Shop items:** {count('shop_items')}")
+        if not recruiting_off(guild):
+            text += f"\n{e('friends')} **Recruits:** {count('recruits')}"
     else:
         text = (f"{e('family')} **Members:** {guild.member_count}\n{e('page')} **Channels:** {len(guild.channels)}\n"
                 f"{e('reactionrole')} **Roles:** {len(guild.roles) - 1}\n{e('latency')} **Ping:** {round(bot.latency * 1000)} ms")
@@ -13574,7 +13644,9 @@ PAGE_ICONS = {
 HELP_FOOTER = "All commands also work with /\nMade by @shivamnvrdie.exe"
 
 
-def total_commands() -> int:
+def total_commands(guild=None) -> int:
+    if recruiting_off(guild):
+        return total_commands() - len(HELP_PAGES["Recruiting"][1])
     return sum(len(data[1]) for data in HELP_PAGES.values())
 
 
@@ -13704,10 +13776,12 @@ class _Anon:  # stand-in user for help_embed (avatar is not needed in the card)
         url = "https://cdn.discordapp.com/embed/avatars/0.png"
 
 
-def help_search(query: str, prefix: str) -> str:
+def help_search(query: str, prefix: str, guild=None) -> str:
     q = query.lower().strip()
     hits, names = [], []
     for page, (_, entries) in HELP_PAGES.items():
+        if page == "Recruiting" and recruiting_off(guild):
+            continue
         for name, usage, info in entries:
             if q in name.lower() or q in info.lower() or q in page.lower():
                 names.append(name)
@@ -13846,7 +13920,7 @@ HELP_SHELVES = (  # heading, the modules under it
 
 def help_home(prefix: str, mods: list, requester) -> str:
     lines = [f"Hi {requester.display_name}, pull up a chair.",
-             f"I know **{total_commands()}** commands. Start any of them with `{prefix}` or `/`."]
+             f"I know **{total_commands(getattr(requester, 'guild', None))}** commands. Start any of them with `{prefix}` or `/`."]
     left = {m["name"]: m for m in mods}
     shelves = [(title, [left.pop(n) for n in names if n in left]) for title, names in HELP_SHELVES]
     shelves.append(("Everything else", list(left.values())))
@@ -13894,7 +13968,7 @@ def help_page_embed(user, prefix: str, mods: list, mode: str, idx: int = 0, sear
         author, body = f"{name} \u2022 Commands List", "## Commands List\n" + help_command_list(prefix, mods, user)
     elif mode == "search":
         author = f"{name} \u2022 Search"
-        body = f"## Search: {discord.utils.escape_markdown((search or '')[:40])}\n" + help_search(search or "", prefix)
+        body = f"## Search: {discord.utils.escape_markdown((search or '')[:40])}\n" + help_search(search or "", prefix, getattr(user, "guild", None))
     else:
         body = f"## Hey, I am {BOT_NAME}\n" + help_home(prefix, mods, user)
     em = discord.Embed(description=body[:4000], color=color)
@@ -13962,6 +14036,8 @@ class HelpView(discord.ui.LayoutView):
     def __init__(self, user, prefix: str, page: str = ALL_PAGE, search: Optional[str] = None):
         super().__init__(timeout=900)
         self.user, self.prefix, self.mods = user, prefix, help_modules()
+        if recruiting_off(getattr(user, "guild", None)):
+            self.mods = [m for m in self.mods if m["name"] != "Recruiting"]
         self.mode, self.idx, self.search = "home", 0, search
         if search is not None:
             self.mode = "search"
@@ -14005,7 +14081,7 @@ class HelpView(discord.ui.LayoutView):
         if self.mode == "home":
             p = self.prefix
             top = (f"## Hey, I am {BOT_NAME}\nHi {self.user.display_name}, pull up a chair.\n"
-                   f"I know **{total_commands()}** commands. Start any of them with `{p}` or `/`.")
+                   f"I know **{total_commands(getattr(self.user, 'guild', None))}** commands. Start any of them with `{p}` or `/`.")
             avatar = bot.user.display_avatar.url if bot.user else self.user.display_avatar.url
             box.add_item(discord.ui.Section(top, accessory=discord.ui.Thumbnail(avatar)))
         else:
@@ -14087,8 +14163,11 @@ async def help_command(ctx: commands.Context, *, query: Optional[str] = None):
 
 @help_command.autocomplete("query")
 async def help_autocomplete(interaction: discord.Interaction, current: str):
-    names = [m[0] for m in HELP_MODULES]
+    off = recruiting_off(interaction.guild)
+    names = [m[0] for m in HELP_MODULES if not (off and m[0] == "Recruiting")]
     for _page, (_icon, entries) in HELP_PAGES.items():
+        if off and _page == "Recruiting":
+            continue
         names += [x[0] for x in entries]
     seen, out = set(), []
     for n in names:
