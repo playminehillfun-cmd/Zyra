@@ -7277,15 +7277,14 @@ def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str],
                 pass
         if piped and pull_text:
             text = pull_text
-        quick = time.monotonic() - started < (15 if piped else 5) and bool(error or text)
+        quick = time.monotonic() - started < (15 if piped or error else 5) and bool(error or text)
         if quick and ticket == data["ticket"]:
             print(f"FFmpeg stopped early: {text}")
-            refused = any(word in f"{error} {text}".lower() for word in ("403", "forbidden", "access denied"))
-            if refused and not piped and page:
-                print("The direct link was refused (403). Trying again through yt-dlp.")
+            if not piped and page:  # 403, 404, an unsupported FFmpeg option...: all skip the direct link
+                print(f"The direct link failed ({error}). Trying again through yt-dlp.")
                 loop.call_soon_threadsafe(retry_piped)
                 return
-            reason = str(error or text.splitlines()[-1])
+            reason = text.splitlines()[-1] if text else str(error)
             reason = re.sub(r"https?://\S+", "[link]", reason)[:300]
             asyncio.run_coroutine_threadsafe(
                 music_tell(data, content=st(f"The song stopped right away. Reason: {reason}")), loop)
@@ -7298,7 +7297,7 @@ def start_audio(guild: discord.Guild, voice, address: str, agent: Optional[str],
     except discord.opus.OpusNotLoaded:  # host without the Opus library: let FFmpeg encode instead
         source.cleanup()
         voice.play(discord.FFmpegOpusAudio(address, executable=program, before_options=before, bitrate=128, pipe=piped,
-                                           options=f"-vn -filter:a volume={volume}"), after=finished)
+                                           options=f"-vn -filter:a volume={volume}", stderr=log), after=finished)
     except discord.ClientException:
         source.cleanup()
         if puller:
@@ -14409,6 +14408,16 @@ def _as_cards(content, kw: dict, force: bool = False, base=None):
 def _card_send(original):
     async def wrapped(self, *args, **kw):
         if len(args) <= 1:
+            if style_mode() != "embed":
+                mentions = kw.get("allowed_mentions")
+                silent = mentions is not None and not (mentions.users or mentions.roles or mentions.everyone)
+                pings_matter = (isinstance(self, discord.abc.Messageable)
+                                and not getattr(self, "interaction", None) and not silent)
+                content = args[0] if args else kw.pop("content", None)
+                content, kw = card_args(content, kw, pings_matter)
+                args = ()
+                if content is not None:
+                    kw["content"] = content
             art = _invoker_art(self)
             _give_thumbnail(kw, art)
             if style_mode() == "embed":
