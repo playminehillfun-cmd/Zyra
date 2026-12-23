@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.parse
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -920,6 +921,81 @@ def link_button(spec: dict) -> discord.ui.Button:
                              url=spec["url"], emoji=spec.get("emoji") or None)
 
 
+RANDOM_IMAGE = "random"  # saved as the big image: a new picture is drawn for every member
+WELCOME_FONT_URL = "https://github.com/google/fonts/raw/main/ofl/pacifico/Pacifico-Regular.ttf"
+WELCOME_FONT_FILE = "Pacifico-Regular.ttf"
+
+
+def welcome_font(size: int):
+    """The stylish font (downloaded once), or a plain one if the host cannot download it."""
+    from PIL import ImageFont
+    if not os.path.exists(WELCOME_FONT_FILE):
+        try:
+            import urllib.request
+            with urllib.request.urlopen(WELCOME_FONT_URL, timeout=10) as reply:
+                data = reply.read()
+            with open(WELCOME_FONT_FILE, "wb") as file:
+                file.write(data)
+        except Exception as error:
+            print(f"Welcome font download failed: {error!r}")
+    for path in (WELCOME_FONT_FILE, "DejaVuSerif-BoldItalic.ttf", "DejaVuSans-Bold.ttf"):
+        try:
+            return ImageFont.truetype(path, size)
+        except OSError:
+            continue
+    return ImageFont.load_default(size)
+
+
+def draw_welcome(avatar: bytes, name: str) -> bytes:
+    """A random gradient background, the avatar in the middle and the welcome line under it."""
+    import colorsys
+    from PIL import Image, ImageDraw, ImageFilter, ImageOps
+    width, height = 1000, 450
+    hue = random.random()
+
+    def tone(shift: float, light: float, alpha: int = 255) -> tuple:
+        rgb = colorsys.hls_to_rgb((hue + shift) % 1, light, 0.65)
+        return tuple(int(v * 255) for v in rgb) + (alpha,)
+
+    mask = Image.linear_gradient("L").resize((1600, 1600)).rotate(random.randint(0, 359))
+    mask = mask.crop(((1600 - width) // 2, (1600 - height) // 2, (1600 + width) // 2, (1600 + height) // 2))
+    image = Image.composite(Image.new("RGBA", (width, height), tone(0, 0.42)),
+                            Image.new("RGBA", (width, height), tone(random.uniform(0.15, 0.4), 0.18)), mask)
+    lights = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+    pen = ImageDraw.Draw(lights)
+    for _ in range(14):
+        x, y, r = random.randint(0, width), random.randint(0, height), random.randint(30, 140)
+        pen.ellipse((x - r, y - r, x + r, y + r), fill=tone(random.uniform(-0.15, 0.3), 0.55, random.randint(40, 110)))
+    image.alpha_composite(lights.filter(ImageFilter.GaussianBlur(28)))
+    pen = ImageDraw.Draw(image)
+    for _ in range(70):  # little stars
+        x, y, r = random.randint(0, width), random.randint(0, height), random.choice((1, 1, 2))
+        pen.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, 190))
+
+    size = 210
+    face = ImageOps.fit(Image.open(io.BytesIO(avatar)).convert("RGBA"), (size, size))
+    circle = Image.new("L", (size * 4, size * 4), 0)
+    ImageDraw.Draw(circle).ellipse((0, 0, size * 4, size * 4), fill=255)
+    left, top = (width - size) // 2, 55
+    pen.ellipse((left - 8, top - 8, left + size + 8, top + size + 8), fill=(255, 255, 255, 255))
+    image.paste(face, (left, top), circle.resize((size, size)))
+
+    # fancy unicode letters become normal ones, symbols the font cannot draw are dropped
+    clean = "".join(c for c in unicodedata.normalize("NFKC", name) if c.isprintable() and ord(c) < 0x250).strip()
+    text, points = f"Welcome {clean or 'friend'}", 68
+    font = welcome_font(points)
+    while pen.textlength(text, font=font) > width - 80 and points > 28:
+        points -= 4
+        font = welcome_font(points)
+    while pen.textlength(text, font=font) > width - 80:
+        text = text[:-2] + "\u2026"
+    pen.text((width // 2, 355), text, font=font, fill=(255, 255, 255, 255), anchor="mm",
+             stroke_width=2, stroke_fill=(0, 0, 0, 170))
+    out = io.BytesIO()
+    image.convert("RGB").save(out, "PNG")
+    return out.getvalue()
+
+
 def image_gallery(url: str) -> discord.ui.MediaGallery:
     """A one-image gallery. Works with both constructor styles of discord.py 2.6+."""
     item = discord.MediaGalleryItem(url)
@@ -963,7 +1039,10 @@ def greet_container(member: Optional[discord.Member], cfg: dict, limit: int = 40
     if thumb and not added:  # nothing but a thumbnail
         container.add_item(discord.ui.Section("\u200b", accessory=discord.ui.Thumbnail(thumb)))
         added = True
-    if cfg.get("image"):
+    if cfg.get("image") == RANDOM_IMAGE:
+        container.add_item(discord.ui.TextDisplay("-# A random welcome picture with the member's avatar goes here."))
+        added = True
+    elif cfg.get("image"):
         container.add_item(image_gallery(cfg["image"]))
         added = True
     inside = [link_button(b) for b in (cfg.get("buttons") or [])[:MAX_GREET_BUTTONS] if b.get("place", "outside") == "inside"]
@@ -1021,7 +1100,7 @@ def greet_embed(member: Optional[discord.Member], cfg: dict, plain: bool = False
     thumb = cfg.get("thumbnail") or (None if plain or member is None else member.display_avatar.url)
     if thumb:
         embed.set_thumbnail(url=thumb)
-    if cfg.get("image"):
+    if cfg.get("image") and cfg["image"] != RANDOM_IMAGE:
         embed.set_image(url=cfg["image"])
     if footer:
         embed.set_footer(text=fit(footer, 2048))
@@ -1048,6 +1127,18 @@ def greet_items(member: Optional[discord.Member], cfg: dict, limit: int = 4000, 
 async def send_welcome(channel: discord.TextChannel, member: discord.Member, cfg: dict, ping: bool = True):
     """Posts a greeting. The member is pinged by {user} in the texts, so a title without {user} pings nobody."""
     mentions = discord.AllowedMentions(everyone=False, roles=False, users=[member] if ping else False)
+    extra = {}
+    if cfg.get("image") == RANDOM_IMAGE:
+        cfg = {**cfg, "image": None}
+        try:
+            if not channel.permissions_for(member.guild.me).attach_files:
+                raise RuntimeError("I need the Attach Files permission in that channel")
+            avatar = await member.display_avatar.replace(size=256, static_format="png").read()
+            picture = await asyncio.to_thread(draw_welcome, avatar, member.display_name)
+            extra["file"] = discord.File(io.BytesIO(picture), filename="welcome.png")
+            cfg["image"] = "attachment://welcome.png"
+        except Exception as error:  # the greeting is still sent without the picture
+            print(f"Welcome picture failed: {error!r}")
     if cfg.get("layout") == "embed":
         buttons = [link_button(b) for b in (cfg.get("buttons") or [])[:MAX_GREET_BUTTONS]]
         view = discord.ui.View(timeout=None)
@@ -1055,12 +1146,12 @@ async def send_welcome(channel: discord.TextChannel, member: discord.Member, cfg
             view.add_item(button)
         content = member.mention if ping and "{user}" in (cfg.get("title", "") + cfg.get("description", "")) else None
         await channel.send(content=content, embed=greet_embed(member, cfg), view=view if buttons else discord.utils.MISSING,
-                           allowed_mentions=mentions)
+                           allowed_mentions=mentions, **extra)
         return
     view = discord.ui.LayoutView(timeout=None)
     for item in greet_items(member, cfg):
         view.add_item(item)
-    await channel.send(view=view, allowed_mentions=mentions)
+    await channel.send(view=view, allowed_mentions=mentions, **extra)
 
 
 # ---------------- Ticket views ----------------
@@ -2389,7 +2480,7 @@ class GreetLookModal(discord.ui.Modal, title="Color and Images"):
             return await say(interaction, "Invalid color. Use hex like `#ff0000`.")
         thumbnail = self.thumb_input.value.strip() or None
         image = self.image_input.value.strip() or None
-        if any(u and not u.startswith(("http://", "https://")) for u in (thumbnail, image)):
+        if any(u and u != RANDOM_IMAGE and not u.startswith(("http://", "https://")) for u in (thumbnail, image)):
             return await say(interaction, "Links must start with http:// or https://")
         before = copy.deepcopy(self.setup.cfg)
         self.setup.cfg.update(color=color, thumbnail=thumbnail, image=image)
@@ -2557,6 +2648,16 @@ class GreetSetupView(discord.ui.LayoutView):
         row.add_item(self.button(f"Buttons ({len(self.cfg['buttons'])})", "\U0001F5B1\uFE0F", open_buttons))
         self.add_item(row)
 
+        if self.kind == "welcome":
+            is_random = self.cfg.get("image") == RANDOM_IMAGE
+
+            async def toggle_random(interaction: discord.Interaction):
+                self.cfg["image"] = None if is_random else RANDOM_IMAGE
+                await self.refresh(interaction)
+            self.add_item(discord.ui.ActionRow(self.button(
+                f"Random Image: {'On' if is_random else 'Off'}", "\U0001F5BC\uFE0F", toggle_random,
+                discord.ButtonStyle.success if is_random else discord.ButtonStyle.secondary)))
+
         async def open_look(interaction: discord.Interaction):
             await interaction.response.send_modal(GreetLookModal(self))
 
@@ -2649,6 +2750,8 @@ class GreetSetupView(discord.ui.LayoutView):
             return await say(interaction, "I need View Channel and Send Messages there.")
         if not (any(self.cfg.get(key) for key in GREET_TEXT_KEYS) or self.cfg.get("image")):
             return await say(interaction, "Nothing to send yet. Add a title or description first.")
+        if self.cfg.get("image") == RANDOM_IMAGE and not perms.attach_files:
+            return await say(interaction, "I need Attach Files there to send the random picture.")
         set_setting(guild.id, self.kind, self.cfg)
         await say(interaction, f"Saved the {label} message for {channel.mention}. You can set the other types too.")
 
@@ -5259,17 +5362,24 @@ async def announce(ctx: commands.Context, *, message: str):
 
 
 # ---------------- Fun ----------------
+def ping_card(text: str) -> discord.ui.LayoutView:
+    """A real card (container): no plain message and no embed."""
+    view = discord.ui.LayoutView(timeout=None)
+    view.add_item(discord.ui.Container(discord.ui.TextDisplay(ic(text))))
+    return view
+
+
 @bot.hybrid_command(name="ping", description="Show bot latency")
 async def ping(ctx: commands.Context):
     started = time.perf_counter()
-    message = await ctx.send(st(ic("\U0001F3D3 Pinging...")))
+    message = await ctx.send(view=ping_card("\U0001F3D3 Pinging..."))
     reply = (time.perf_counter() - started) * 1000
     started = time.perf_counter()
     db.execute("SELECT 1").fetchone()
     database = (time.perf_counter() - started) * 1000
     gateway = f"{bot.latency * 1000:.0f} ms" if math.isfinite(bot.latency) else "measuring"
-    await message.edit(content=st(ic(f"\U0001F3D3 Pong!\nGateway: **{gateway}**\nReply: **{reply:.0f} ms**\n"
-                                     f"Database: **{database:.2f} ms**")))
+    await message.edit(view=ping_card(f"\U0001F3D3 Pong!\nGateway: **{gateway}**\nReply: **{reply:.0f} ms**\n"
+                                      f"Database: **{database:.2f} ms**"))
 
 
 @bot.hybrid_command(name="8ball", description="Ask the magic 8-ball")
@@ -10791,13 +10901,55 @@ async def ship(ctx: commands.Context, first: discord.Member, second: Optional[di
     await ctx.send(embed=game_card("Ship", text, "rex_love"), allowed_mentions=NO_PINGS)
 
 
+GIF_API = "https://nekos.best/api/v2/"  # free anime GIFs (safe for work), no API key needed
+
+
+async def anime_gif(action: str) -> Optional[dict]:
+    """A random anime GIF for one action, or None when the website does not answer."""
+    try:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6),
+                                         headers={"User-Agent": "DiscordBot social commands"}) as session:
+            async with session.get(GIF_API + action) as reply:
+                reply.raise_for_status()
+                return (await reply.json())["results"][0]
+    except Exception as error:
+        print(f"Anime GIF failed ({action}): {error!r}")
+        return None
+
+
 async def social_action(ctx: commands.Context, member: discord.Member, verb: str, mark: str):
     text = (f"{ctx.author.mention} {verb} themselves. Awkward." if member == ctx.author
             else f"{ctx.author.mention} {verb} {member.mention}!")
-    action = ctx.command.name
-    if icon_art(e(action, "")):
-        return await ctx.send(embed=simple_card(action.title(), text, action), allowed_mentions=NO_PINGS)
-    await ctx.send(st(f"{mark} {text}"), allowed_mentions=NO_PINGS)
+    await ctx.defer()  # slash commands must answer within 3 seconds
+    gif = await anime_gif(ctx.command.name)
+    if gif is None:
+        return await ctx.send(st(f"{mark} {text}"), allowed_mentions=NO_PINGS)
+    embed = BareEmbed(description=f"{mark} {text}", color=EMBED_COLOR)
+    embed.set_image(url=gif["url"])
+    if gif.get("anime_name"):
+        embed.set_footer(text=f"Anime: {gif['anime_name']}")
+    await ctx.send(embed=embed, allowed_mentions=NO_PINGS)
+
+
+# command name (also the GIF category) -> (verb, emoji). Prefix only, so no slash command slots are used.
+EXTRA_ACTIONS = {
+    "kiss": ("kisses", "\U0001F48B"), "cuddle": ("cuddles", "\U0001F970"), "poke": ("pokes", "\U0001F449"),
+    "bite": ("bites", "\U0001F62C"), "punch": ("punches", "\U0001F44A"), "tickle": ("tickles", "\U0001F923"),
+    "bonk": ("bonks", "\U0001F528"), "feed": ("feeds", "\U0001F35C"),
+    "handhold": ("holds hands with", "\U0001F91D"),
+}
+
+
+def add_social_command(name: str, verb: str, mark: str):
+    @bot.command(name=name, help=f"{name.title()} someone")
+    @commands.guild_only()
+    async def action(ctx: commands.Context, member: discord.Member):
+        await social_action(ctx, member, verb, mark)
+
+
+for _name, (_verb, _mark) in EXTRA_ACTIONS.items():
+    add_social_command(_name, _verb, _mark)
+NOPREFIX_NEVER.update(EXTRA_ACTIONS)  # common words in chat, so they always need the prefix
 
 
 @bot.hybrid_command(name="hug", description="Give someone a hug")
@@ -13274,7 +13426,9 @@ HELP_PAGES = {
         ("8ball", "<question>", "Magic 8-ball"), ("coinflip", "", "Flip a coin"), ("roll", "[sides]", "Roll a die"),
         ("choose", "<a, b>", "Pick one"), ("rate", "<thing>", "Rate it"), ("howgay", "[@user]", "Random fun meter"),
         ("ship", "<@user> [@user]", "Match percent"), ("hug", "<@user>", "Hug"), ("slap", "<@user>", "Slap"),
-        ("pat", "<@user>", "Pat"), ("highfive", "<@user>", "High five"), ("joke", "", "Random joke"),
+        ("pat", "<@user>", "Pat"), ("highfive", "<@user>", "High five"),
+        ("kiss", "<@user>", "Kiss"), ("cuddle", "<@user>", "Cuddle"), ("poke", "<@user>", "Poke"), ("bite", "<@user>", "Bite"), ("punch", "<@user>", "Punch"), ("tickle", "<@user>", "Tickle"), ("bonk", "<@user>", "Bonk"), ("feed", "<@user>", "Feed"), ("handhold", "<@user>", "Handhold"), 
+        ("joke", "", "Random joke"),
         ("fact", "", "Random fact"), ("truth", "", "Truth question"), ("dare", "", "Dare"), ("riddle", "", "Riddle"),
         ("wouldyourather", "", "Vote game"), ("reverse", "<text>", "Reverse text"), ("mock", "<text>", "Mocking text")]),
     "Greet": ("\U0001F44B", [
