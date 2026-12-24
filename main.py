@@ -922,22 +922,38 @@ def link_button(spec: dict) -> discord.ui.Button:
 
 
 RANDOM_IMAGE = "random"  # saved as the big image: a new picture is drawn for every member
-WELCOME_FONT_URL = "https://github.com/google/fonts/raw/main/ofl/pacifico/Pacifico-Regular.ttf"
-WELCOME_FONT_FILE = "Pacifico-Regular.ttf"
+FONT_CSS_URL = "https://fonts.googleapis.com/css2?family=Metal+Mania&display=swap"
+FONT_FILE_URL = "https://github.com/google/fonts/raw/main/ofl/metalmania/MetalMania-Regular.ttf"
+WELCOME_FONT_FILE = "MetalMania-Regular.ttf"
+
+
+def download_font():
+    """Saves Metal Mania next to the bot. Tries Google Fonts first, then the GitHub copy."""
+    import urllib.request
+
+    def read(url: str) -> bytes:
+        with urllib.request.urlopen(url, timeout=10) as reply:
+            return reply.read()
+
+    for source in ("css", "file"):
+        try:
+            if source == "css":
+                url = re.search(r"url\((https://[^)]+\.ttf)\)", read(FONT_CSS_URL).decode()).group(1)
+            else:
+                url = FONT_FILE_URL
+            data = read(url)
+            with open(WELCOME_FONT_FILE, "wb") as file:
+                file.write(data)
+            return
+        except Exception as error:
+            print(f"Font download failed ({source}): {error!r}")
 
 
 def welcome_font(size: int):
-    """The stylish font (downloaded once), or a plain one if the host cannot download it."""
+    """Metal Mania (downloaded once), or a plain font if the host cannot download it."""
     from PIL import ImageFont
     if not os.path.exists(WELCOME_FONT_FILE):
-        try:
-            import urllib.request
-            with urllib.request.urlopen(WELCOME_FONT_URL, timeout=10) as reply:
-                data = reply.read()
-            with open(WELCOME_FONT_FILE, "wb") as file:
-                file.write(data)
-        except Exception as error:
-            print(f"Welcome font download failed: {error!r}")
+        download_font()
     for path in (WELCOME_FONT_FILE, "DejaVuSerif-BoldItalic.ttf", "DejaVuSans-Bold.ttf"):
         try:
             return ImageFont.truetype(path, size)
@@ -4439,8 +4455,10 @@ async def antinukewhitelist_remove(ctx: commands.Context, user: discord.User):
 
 # ---------------- Purge ----------------
 def purge_card(ctx: commands.Context, count: int) -> discord.Embed:
-    return simple_card("Purged", f"Cleared **{count}** message{'' if count == 1 else 's'} from {ctx.channel.mention}\n"
-                       f"-# by {ctx.author.display_name}", "purge")
+    embed = simple_card("Purged", f"Cleared **{count}** message{'' if count == 1 else 's'} from {ctx.channel.mention}\n"
+                        f"-# by {ctx.author.display_name}", "purge")
+    embed.set_thumbnail(url=ctx.author.display_avatar.url)
+    return embed
 
 
 @mod_command("purge", "Delete recent messages", manage_messages=True)
@@ -5809,21 +5827,8 @@ async def open_form(ctx: commands.Context, factory, label: str = "Open Form"):
 
 
 async def send_typed(ctx: commands.Context, word: str, view: discord.ui.View, embed: discord.Embed):
-    """Types a word, erases it, types another, then turns into the menu."""
-    def frame(text: str) -> discord.Embed:
-        return discord.Embed(description=f"## {text}\u258C", color=embed.color)
-
-    first, second = word.upper()[:30], "OPENING MENU"
-    message = await ctx.send(embed=frame(first[:len(first) // 2]), allowed_mentions=NO_PINGS)
-    try:
-        for text in (first, first[:2], second):
-            await asyncio.sleep(0.7)
-            await message.edit(embed=frame(text))
-        await asyncio.sleep(0.7)
-    except discord.HTTPException:
-        pass  # the animation is only decoration: still show the menu
-    await message.edit(embed=embed, view=view)
-    return message
+    """Sends the menu at once, with no animation."""
+    return await ctx.send(embed=embed, view=view, allowed_mentions=NO_PINGS)
 
 
 async def send_menu(ctx: commands.Context, view: OwnerView, embed: discord.Embed):
@@ -10500,10 +10505,10 @@ def draw_tv_panel() -> bytes:
     image = Image.new("RGB", (width, height), _hex(pal["bg"]))
     draw = ImageDraw.Draw(image)
     draw.rectangle((0, 0, width, 10), fill=_hex(pal["accent"]))
-    draw.text((width / 2, 66), "VOICE CONTROLS", font=ImageFont.load_default(size=58), fill=_hex(pal["text"]), anchor="mm")
-    draw.text((width / 2, 118), "Control your own voice channel", font=ImageFont.load_default(size=30), fill=_hex(pal["muted"]), anchor="mm")
+    draw.text((width / 2, 66), "VOICE CONTROLS", font=welcome_font(58), fill=_hex(pal["text"]), anchor="mm")
+    draw.text((width / 2, 118), "Control your own voice channel", font=welcome_font(30), fill=_hex(pal["muted"]), anchor="mm")
     draw.rounded_rectangle((width / 2 - 70, 150, width / 2 + 70, 156), radius=3, fill=_hex(pal["accent"]))
-    font = ImageFont.load_default(size=34)
+    font = welcome_font(34)
     for index, (action, _, _) in enumerate(TV_BUTTONS):
         x, y = pad + cell_w * (index % columns), top + cell_h * (index // columns)
         draw.rounded_rectangle((x + 8, y + 8, x + cell_w - 8, y + cell_h - 8), radius=24, fill=_hex(pal["tile"]),
@@ -10806,13 +10811,26 @@ async def balance(ctx: commands.Context, member: Optional[discord.Member] = None
     await ctx.send(st(f"\U0001FA99 {member.mention} has **{wallet(ctx.guild.id, member.id)[0]}** coins."), allowed_mentions=NO_PINGS)
 
 
-@bot.hybrid_command(name="leaderboard", aliases=["lb", "richest"], description="Show the richest members")
+@bot.hybrid_command(name="leaderboard", aliases=["lb", "richest"], description="Top members: coins, messages (m) or invites (i)")
+@app_commands.describe(kind="m for messages, i for invites, empty for coins")
 @commands.guild_only()
 @app_commands.guild_only()
-async def leaderboard(ctx: commands.Context):
-    rows = run_sql("SELECT user_id, coins FROM wallets WHERE guild_id=? AND coins>0 ORDER BY coins DESC LIMIT 10", ctx.guild.id)
-    lines = [f"**{n}.** <@{user}> {coins} coins" for n, (user, coins) in enumerate(rows, 1)]
-    await ctx.send(embed=game_card("Leaderboard", "\n".join(lines) or "Nobody has coins yet. Use the daily command.", "crown"), allowed_mentions=NO_PINGS)
+async def leaderboard(ctx: commands.Context, kind: Optional[str] = None):
+    guild_id, kind = ctx.guild.id, (kind or "").lower()
+    if kind in ("m", "msg", "msgs", "messages"):
+        title, unit, empty = "Message Leaderboard", "messages", "No messages counted yet."
+        rows = run_sql("SELECT user_id, messages FROM levels WHERE guild_id=? AND messages>0 ORDER BY messages DESC LIMIT 10", guild_id)
+    elif kind in ("i", "inv", "invite", "invites"):
+        title, unit, empty = "Invite Leaderboard", "invites", "Nobody has invites yet."
+        found = run_sql("SELECT inviter_id, COUNT(*), SUM(left) FROM invite_joins WHERE guild_id=? AND inviter_id>0 "
+                        "GROUP BY inviter_id", guild_id)
+        totals = [(user, int(joins) - int(left or 0)) for user, joins, left in found]
+        rows = sorted((r for r in totals if r[1] > 0), key=lambda r: r[1], reverse=True)[:10]
+    else:
+        title, unit, empty = "Leaderboard", "coins", "Nobody has coins yet. Use the daily command."
+        rows = run_sql("SELECT user_id, coins FROM wallets WHERE guild_id=? AND coins>0 ORDER BY coins DESC LIMIT 10", guild_id)
+    lines = [f"**{n}.** <@{user}> {amount:,} {unit}" for n, (user, amount) in enumerate(rows, 1)]
+    await ctx.send(embed=game_card(title, "\n".join(lines) or empty, "crown"), allowed_mentions=NO_PINGS)
 
 
 
@@ -13536,7 +13554,7 @@ HELP_PAGES = {
         ("eco withdraw", "<amount|all>", "Take coins out"), ("eco pay", "<@user> <amount>", "Send coins"),
         ("eco give", "<@user> <amount>", "Admin: add coins"), ("eco take", "<@user> <amount>", "Admin: remove coins"),
         ("eco robbing", "<on|off>", "Admin: allow robbing"),
-        ("daily", "", "Claim daily coins"), ("balance", "[@user]", "Show coins"), ("leaderboard", "", "Richest members")]),
+        ("daily", "", "Claim daily coins"), ("balance", "[@user]", "Show coins"), ("leaderboard", "[m|i]", "Top coins, messages or invites")]),
     "Triggers": ("\u26A1", [
         ("trigger", "", "List triggers"), ("trigger add", "<trigger> | <response>", "Add auto reply (sent as a card)"),
         ("trigger edit", "<trigger> | <response>", "Change reply"), ("trigger remove", "<phrase>", "Delete"),
@@ -14059,7 +14077,6 @@ class HelpView(discord.ui.LayoutView):
 
     def add_shelf(self, box: discord.ui.Container, number: int, title: str, found: list):
         chips = "  \u2022  ".join(f"{mod_icon(self.mods[i])} {self.mods[i]['name']}".strip() for i in found)
-        box.add_item(discord.ui.Separator())
         box.add_item(discord.ui.TextDisplay(f"**{title}**\n{chips}"))
         options = []
         for i in found[:25]:
@@ -14079,12 +14096,12 @@ class HelpView(discord.ui.LayoutView):
         box = discord.ui.Container()
         if self.mode == "home":
             p = self.prefix
-            top = (f"## Hey, I am {BOT_NAME}\nHi {self.user.display_name}, pull up a chair.\n"
+            top = (f"### Hey, I am {BOT_NAME}\nHi {self.user.display_name}, pull up a chair.\n"
                    f"I know **{total_commands(getattr(self.user, 'guild', None))}** commands. Start any of them with `{p}` or `/`.")
             avatar = bot.user.display_avatar.url if bot.user else self.user.display_avatar.url
             box.add_item(discord.ui.Section(top, accessory=discord.ui.Thumbnail(avatar)))
         else:
-            box.add_item(discord.ui.TextDisplay(self.embed().description))
+            box.add_item(discord.ui.TextDisplay(re.sub(r"\n\s*\n+", "\n", self.embed().description).strip()))
         for number, (title, found) in enumerate(self.shelves()):
             self.add_shelf(box, number, title, found)
 
@@ -14192,20 +14209,18 @@ def embed_to_container(em: discord.Embed) -> discord.ui.Container:
     thumb = em.thumbnail.url if em.thumbnail else None
     if thumb and str(thumb).startswith("attachment://"):
         thumb = None
-    if head:
-        container.add_item(discord.ui.Section(fit(head, 300), accessory=discord.ui.Thumbnail(thumb)) if thumb
-                           else discord.ui.TextDisplay(fit(head, 300)))
     fields = "\n".join(f"**{ic(f.name)}**\n{ic(f.value)}" for f in em.fields)
-    text = fit("\n\n".join(part for part in (body, fields) if part), 3300)
+    if head:
+        head = fit("#" + head if head.startswith("## ") else head, 300)  # smaller heading, less space around it
+    body = re.sub(r"\n\s*\n+", "\n", "\n".join(part for part in (body, fields) if part)).strip()
+    text = "\n".join(part for part in (head, fit(body, 3300)) if part)
     if text:
-        if head:
-            container.add_item(discord.ui.Separator())
-        container.add_item(discord.ui.TextDisplay(text))
+        container.add_item(discord.ui.Section(text, accessory=discord.ui.Thumbnail(thumb)) if thumb
+                           else discord.ui.TextDisplay(text))
     image = em.image.url if em.image else None
     if image and not str(image).startswith("attachment://"):
         container.add_item(image_gallery(image))
     if em.footer and em.footer.text:
-        container.add_item(discord.ui.Separator())
         container.add_item(discord.ui.TextDisplay(fit(f"-# {ic(em.footer.text)}", 300)))
     if not container.children:
         container.add_item(discord.ui.TextDisplay("\u200b"))
@@ -15266,8 +15281,13 @@ async def emojiclean_command(ctx: commands.Context, confirm: str = ""):
 async def messages_command(ctx: commands.Context, member: Optional[discord.Member] = None):
     member = member or ctx.author
     count, today, week = message_stats(ctx.guild.id, member.id)
-    await info_card(ctx, "Messages", f"{member.mention}\n**Total:** {count:,}\n**Today:** {today:,}\n**Last 7 days:** {week:,}", "page")
-
+    mark = PACK.get("arrow_blue") or arrow()
+    text = (f"> {member.mention} has **{count:,}** message{'' if count == 1 else 's'}.\n\n"
+            f"{mark} Total: `{count:,}`\n{mark} Today: `{today:,}`\n{mark} Last 7 days: `{week:,}`")
+    embed = discord.Embed(title="Message log", description=text, color=EMBED_COLOR, timestamp=discord.utils.utcnow())
+    embed.set_thumbnail(url=member.display_avatar.url)
+    embed.set_footer(text=ctx.guild.name)
+    await ctx.send(embed=embed, allowed_mentions=NO_PINGS)
 
 
 
