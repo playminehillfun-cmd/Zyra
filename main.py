@@ -792,9 +792,12 @@ class IconView(discord.ui.View):
 EMBED_COLOR = NO_LINE  # colorless embeds (no visible line)
 
 # ---------------- Every plain text reply is sent as a card ----------------
+PLAIN_TEXT = contextvars.ContextVar("plain_text", default=False)  # set while !say sends
+
+
 def card_args(content, kwargs: dict, pings_matter: bool = False) -> tuple:
     """Moves plain text into an embed. Lone links stay text so Discord can preview them."""
-    if not isinstance(content, str) or not content.strip():
+    if PLAIN_TEXT.get() or not isinstance(content, str) or not content.strip():
         return content, kwargs
     if any(kwargs.get(k) for k in ("embed", "embeds", "poll", "stickers")):
         return content, kwargs
@@ -962,6 +965,66 @@ def welcome_font(size: int):
     return ImageFont.load_default(size)
 
 
+BACKGROUND_FOLDER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "welcome_backgrounds")
+BACKGROUND_PLACES = (  # Wikipedia page names: the main picture of the page is used. Add any you like.
+    "Taj Mahal", "Great Wall of China", "Petra", "Colosseum", "Machu Picchu", "Chichen Itza", "Christ the Redeemer (statue)",
+    "Giza pyramid complex", "Eiffel Tower", "Burj Khalifa", "Tokyo Tower", "Leaning Tower of Pisa", "Big Ben",
+    "Sahara", "Wadi Rum", "Thar Desert", "Namib", "Atacama Desert", "Mount Everest", "Grand Canyon", "Niagara Falls",
+    "Aurora", "Mount Fuji", "Santorini", "Venice", "Great Barrier Reef", "Angkor Wat", "Neuschwanstein Castle",
+    "Milky Way", "Victoria Falls",
+)
+WEB_AGENT = {"User-Agent": "DiscordWelcomeBot/1.0 (welcome pictures)"}
+last_background = [None]
+
+
+def read_url(url: str) -> bytes:
+    import urllib.request
+    with urllib.request.urlopen(urllib.request.Request(url, headers=WEB_AGENT), timeout=8) as reply:
+        return reply.read(15_000_000)
+
+
+def place_picture(place: str) -> bytes:
+    from urllib.parse import urlencode
+    query = urlencode({"action": "query", "titles": place, "prop": "pageimages", "piprop": "thumbnail",
+                       "pithumbsize": 1280, "redirects": 1, "format": "json"})
+    pages = json.loads(read_url("https://en.wikipedia.org/w/api.php?" + query))["query"]["pages"]
+    return read_url(next(iter(pages.values()))["thumbnail"]["source"])
+
+
+def anime_picture() -> bytes:
+    kind = random.choice(("neko", "waifu", "husbando", "kitsune"))
+    return read_url(json.loads(read_url("https://nekos.best/api/v2/" + kind))["results"][0]["url"])
+
+
+def random_background(width: int, height: int):
+    """A picture from your welcome_backgrounds folder, a famous place or anime art. None when all of them fail."""
+    from PIL import Image, ImageOps
+    try:
+        own = [f for f in os.listdir(BACKGROUND_FOLDER) if f.lower().endswith((".png", ".jpg", ".jpeg", ".webp"))]
+    except OSError:
+        own = []
+    for _ in range(3):
+        kinds = ["place", "place", "anime"] + (["own", "own"] if own else [])
+        kind = random.choice(kinds)
+        try:
+            if kind == "own":
+                pick = random.choice([f for f in own if f != last_background[0]] or own)
+                with open(os.path.join(BACKGROUND_FOLDER, pick), "rb") as file:
+                    data = file.read()
+            elif kind == "place":
+                pick = random.choice([p for p in BACKGROUND_PLACES if p != last_background[0]])
+                data = place_picture(pick)
+            else:
+                pick, data = "anime", anime_picture()
+            picture = Image.open(io.BytesIO(data)).convert("RGBA")
+            last_background[0] = pick
+            # tall art is cut near the top, where the faces are
+            return ImageOps.fit(picture, (width, height), centering=(0.5, 0.25 if picture.height > picture.width else 0.5))
+        except Exception as error:
+            print(f"Welcome background failed ({kind}): {error!r}")
+    return None
+
+
 def draw_welcome(avatar: bytes, name: str) -> bytes:
     """A random gradient background, the avatar in the middle and the welcome line under it."""
     import colorsys
@@ -987,6 +1050,11 @@ def draw_welcome(avatar: bytes, name: str) -> bytes:
     for _ in range(70):  # little stars
         x, y, r = random.randint(0, width), random.randint(0, height), random.choice((1, 1, 2))
         pen.ellipse((x - r, y - r, x + r, y + r), fill=(255, 255, 255, 190))
+
+    photo = random_background(width, height)
+    if photo is not None:  # the gradient above is only the backup
+        image = Image.alpha_composite(photo, Image.new("RGBA", (width, height), (0, 0, 0, 70)))  # darker, so the name reads
+        pen = ImageDraw.Draw(image)
 
     size = 210
     face = ImageOps.fit(Image.open(io.BytesIO(avatar)).convert("RGBA"), (size, size))
@@ -10811,13 +10879,13 @@ async def balance(ctx: commands.Context, member: Optional[discord.Member] = None
     await ctx.send(st(f"\U0001FA99 {member.mention} has **{wallet(ctx.guild.id, member.id)[0]}** coins."), allowed_mentions=NO_PINGS)
 
 
-@bot.hybrid_command(name="leaderboard", aliases=["lb", "richest"], description="Top members: coins, messages (m) or invites (i)")
-@app_commands.describe(kind="m for messages, i for invites, empty for coins")
+@bot.hybrid_command(name="leaderboard", aliases=["lb", "richest"], description="Top members by messages (m) or invites (i)")
+@app_commands.describe(kind="m for messages, i for invites")
 @commands.guild_only()
 @app_commands.guild_only()
 async def leaderboard(ctx: commands.Context, kind: Optional[str] = None):
     guild_id, kind = ctx.guild.id, (kind or "").lower()
-    if kind in ("m", "msg", "msgs", "messages"):
+    if kind in ("", "m", "msg", "msgs", "messages"):
         title, unit, empty = "Message Leaderboard", "messages", "No messages counted yet."
         rows = run_sql("SELECT user_id, messages FROM levels WHERE guild_id=? AND messages>0 ORDER BY messages DESC LIMIT 10", guild_id)
     elif kind in ("i", "inv", "invite", "invites"):
@@ -10827,8 +10895,7 @@ async def leaderboard(ctx: commands.Context, kind: Optional[str] = None):
         totals = [(user, int(joins) - int(left or 0)) for user, joins, left in found]
         rows = sorted((r for r in totals if r[1] > 0), key=lambda r: r[1], reverse=True)[:10]
     else:
-        title, unit, empty = "Leaderboard", "coins", "Nobody has coins yet. Use the daily command."
-        rows = run_sql("SELECT user_id, coins FROM wallets WHERE guild_id=? AND coins>0 ORDER BY coins DESC LIMIT 10", guild_id)
+        return await ctx.send(st("Use lb m for messages or lb i for invites."), ephemeral=True)
     lines = [f"**{n}.** <@{user}> {amount:,} {unit}" for n, (user, amount) in enumerate(rows, 1)]
     await ctx.send(embed=game_card(title, "\n".join(lines) or empty, "crown"), allowed_mentions=NO_PINGS)
 
@@ -12283,7 +12350,11 @@ async def say_command(ctx: commands.Context, *, text: str):
     text = format_text(text, ctx.guild)[:2000]
     if not text:
         return await reply(ctx, "Write something for me to say.")
-    await ctx.channel.send(text, allowed_mentions=NO_PINGS)
+    token = PLAIN_TEXT.set(True)
+    try:
+        await ctx.channel.send(text, allowed_mentions=NO_PINGS)
+    finally:
+        PLAIN_TEXT.reset(token)
     try:
         await ctx.message.delete()
     except discord.HTTPException:
@@ -15466,10 +15537,11 @@ async def refresh_status(guild: discord.Guild):
 
 
 # ---------------- Economy commands are turned off ----------------
-for _name in ("eco", "daily", "balance", "leaderboard", "shop", "inventory", "profile"):
+for _name in ("eco", "daily", "balance", "shop", "inventory", "profile"):
     bot.remove_command(_name)
     bot.tree.remove_command(_name)
 HELP_PAGES.pop("Economy", None)
+HELP_PAGES["General"][1].append(("lb", "[m|i]", "Top members by messages or invites"))
 
 watch_hot_tables()  # after every table has been created
 
