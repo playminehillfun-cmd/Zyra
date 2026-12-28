@@ -15579,8 +15579,14 @@ RISKY_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels
                "manage_nicknames", "kick_members", "ban_members", "moderate_members", "mention_everyone")
 
 
+TAG_EMOJI = "<:IND_rBoy:1587146205765574796>"
+
+
 def role_notice(title: str, text: str, member: discord.Member) -> discord.Embed:
-    embed = simple_card(title, text, "reactionrole")
+    if title == "Server Tag":
+        embed = simple_card(f"{TAG_EMOJI} {title}", text, "reactionrole", plain=True)  # your emoji, not the dark icon
+    else:
+        embed = simple_card(title, text, "reactionrole")
     embed.set_thumbnail(url=member.display_avatar.url)
     return embed
 
@@ -15692,7 +15698,7 @@ def wears_tag(user: dict, guild_id: int) -> bool:
 
 
 async def apply_tag_role(guild: discord.Guild, data: dict, announce: bool = True) -> bool:
-    """Gives or removes the tag role for one member. data is the member as Discord sends it. True = role given."""
+    """Gives or removes the tag role for one member. data is the member as Discord sends it. True = role given or removed."""
     user = data.get("user") or {}
     cfg = get_setting(guild.id, "tagrole") or {}
     role = guild.get_role(cfg.get("role") or 0)
@@ -15707,7 +15713,10 @@ async def apply_tag_role(guild: discord.Guild, data: dict, announce: bool = True
         member = guild.get_member(member_id) or await guild.fetch_member(member_id)
         if not wears:
             await member.remove_roles(role, reason="Server tag removed")
-            return False
+            if announce:
+                await send_role_notice(member, cfg.get("channel"), "Server Tag",
+                                       f"{member.mention} changed their server tag, so the {role.mention} role was removed.")
+            return True
         await member.add_roles(role, reason="Uses the server tag")
         if announce:
             tag = (user.get("primary_guild") or {}).get("tag") or "server"
