@@ -15620,7 +15620,7 @@ class RoleNoticeView(PanelView):
         text = (f"**Role:** {'<@&%d>' % cfg['role'] if cfg.get('role') else 'None'}\n"
                 f"**Channel:** {'<#%d>' % cfg['channel'] if cfg.get('channel') else 'None'}\n")
         if self.key == "tagrole":
-            return simple_card("Tag Role Setup", text + "A message is sent when a member gets this role.", "reactionrole")
+            return simple_card("Tag Role Setup", text + "Members who use this server's tag get the role and a message.", "reactionrole")
         text += f"**Status text:** {vanity_text(self.guild, cfg) or 'Not set'}\n"
         text += ("Members with this text in their custom status get the role." if bot.intents.presences else
                  "**Not working yet:** turn on Presence Intent in the Developer Portal (Bot page), then restart the bot.")
@@ -15634,14 +15634,22 @@ class RoleNoticeView(PanelView):
                 return await say(interaction, "I cannot give that role. Pick a normal role below my highest role.")
             if actor != self.guild.owner and role >= actor.top_role:
                 return await say(interaction, "That role is not below your highest role.")
-            if self.key == "vanityrole" and any(getattr(role.permissions, p) for p in RISKY_PERMS):
-                return await say(interaction, "That role has staff permissions. Anyone could take it through their status.")
+            if any(getattr(role.permissions, p) for p in RISKY_PERMS):
+                return await say(interaction, "That role has staff permissions. Anyone could take it through their tag or status.")
         self.save(role=role.id if role else None)
         await self.redraw(interaction)
+        self.check_now()
 
     async def pick_channel(self, interaction, ids):
         self.save(channel=ids[0] if ids else None)
         await self.redraw(interaction)
+        self.check_now()
+
+    def check_now(self):
+        if self.key == "tagrole" and self.cfg().get("role") and self.cfg().get("channel"):
+            task = asyncio.create_task(sweep_tags(self.guild))
+            slow_tasks.add(task)
+            task.add_done_callback(slow_tasks.discard)
 
     async def write(self, interaction):
         async def submit(i, values):
@@ -15660,7 +15668,7 @@ def vanity_text(guild: discord.Guild, cfg: dict) -> str:
     return cfg.get("text") or (f".gg/{code}" if code else "")
 
 
-@admin_command("tagrole", "Send a message when a member gets a role")
+@admin_command("tagrole", "Give a role to members who use the server tag")
 async def tagrole_command(ctx: commands.Context):
     await open_panel(ctx, RoleNoticeView(ctx.author.id, ctx.guild, "tagrole"))
 
@@ -15674,12 +15682,99 @@ async def vanity_command(ctx: commands.Context):
     await open_panel(ctx, RoleNoticeView(ctx.author.id, ctx.guild, "vanityrole"))
 
 
-@bot.listen("on_member_update")
-async def tag_role_listener(before: discord.Member, after: discord.Member):
-    cfg = get_setting(after.guild.id, "tagrole") or {}
-    role = after.guild.get_role(cfg.get("role") or 0)
-    if role and role in after.roles and role not in before.roles:
-        await send_role_notice(after, cfg.get("channel"), "New Role", f"{after.mention} got the {role.mention} role.")
+tag_busy = set()  # (server, member) being updated, so one change never sends two messages
+
+
+def wears_tag(user: dict, guild_id: int) -> bool:
+    """True when the member shows THIS server's tag. Read from Discord's own data."""
+    tag = user.get("primary_guild") or {}
+    return bool(tag.get("identity_enabled")) and str(tag.get("identity_guild_id")) == str(guild_id)
+
+
+async def apply_tag_role(guild: discord.Guild, data: dict, announce: bool = True) -> bool:
+    """Gives or removes the tag role for one member. data is the member as Discord sends it. True = role given."""
+    user = data.get("user") or {}
+    cfg = get_setting(guild.id, "tagrole") or {}
+    role = guild.get_role(cfg.get("role") or 0)
+    if not role or "primary_guild" not in user or user.get("bot") or role >= guild.me.top_role:
+        return False
+    member_id = int(user["id"])
+    wears, has = wears_tag(user, guild.id), str(role.id) in map(str, data.get("roles", []))
+    if wears == has or (guild.id, member_id) in tag_busy:
+        return False
+    tag_busy.add((guild.id, member_id))
+    try:
+        member = guild.get_member(member_id) or await guild.fetch_member(member_id)
+        if not wears:
+            await member.remove_roles(role, reason="Server tag removed")
+            return False
+        await member.add_roles(role, reason="Uses the server tag")
+        if announce:
+            tag = (user.get("primary_guild") or {}).get("tag") or "server"
+            await send_role_notice(member, cfg.get("channel"), "Server Tag",
+                                   f"{member.mention} is now using the **{tag}** tag and got the {role.mention} role.")
+        return True
+    except discord.HTTPException as error:
+        print(f"Tag role failed: {error}")
+        return False
+    finally:
+        tag_busy.discard((guild.id, member_id))
+
+
+async def sweep_tags(guild: discord.Guild):
+    """Checks every member. Catches tags changed while the bot was off. At most 10 messages per check."""
+    cfg = get_setting(guild.id, "tagrole") or {}
+    if not guild.get_role(cfg.get("role") or 0):
+        return
+    after, sent = None, 0
+    try:
+        while True:
+            page = await bot.http.get_members(guild.id, 1000, after)
+            for data in page:
+                if await apply_tag_role(guild, data, announce=sent < 10):
+                    sent += 1
+                    await asyncio.sleep(1)
+            if len(page) < 1000:
+                return
+            after = page[-1]["user"]["id"]
+    except discord.HTTPException as error:
+        print(f"Tag check failed: {error}")
+
+
+@tasks.loop(minutes=5)
+async def tag_sweep_loop():
+    for guild in list(bot.guilds):
+        try:
+            await sweep_tags(guild)
+        except Exception as error:  # one server must not stop the loop
+            print(f"Tag check error: {error!r}")
+
+
+def watch_tag_events():
+    """Reads tag changes straight from the gateway, so they work on any discord.py version."""
+    def wrap(name):
+        original = bot._connection.parsers[name]
+
+        def parse(data):
+            original(data)
+            guild = bot.get_guild(int(data["guild_id"]))
+            if guild:
+                task = asyncio.create_task(apply_tag_role(guild, data))
+                slow_tasks.add(task)
+                task.add_done_callback(slow_tasks.discard)
+        bot._connection.parsers[name] = parse
+
+    for name in ("GUILD_MEMBER_UPDATE", "GUILD_MEMBER_ADD"):
+        wrap(name)
+
+
+watch_tag_events()
+
+
+@bot.listen("on_ready")
+async def start_tag_sweep():
+    if not tag_sweep_loop.is_running():
+        tag_sweep_loop.start()
 
 
 @bot.listen("on_presence_update")
@@ -15704,7 +15799,7 @@ async def vanity_listener(before: discord.Member, after: discord.Member):
         print(f"Vanity role failed: {error}")
 
 
-HELP_PAGES["General"][1].extend([("tagrole", "", "Message when a member gets a role"),
+HELP_PAGES["General"][1].extend([("tagrole", "", "Role and message for using the server tag"),
                                  ("vanity", "role", "Role for showing your invite in the status")])
 NOPREFIX_NEVER.update({"tagrole", "vanity"})
 
