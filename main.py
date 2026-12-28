@@ -2322,11 +2322,27 @@ def set_command_places(tree):
         top.allowed_contexts = app_commands.AppCommandContext(guild=True, dm_channel=anywhere, private_channel=anywhere)
 
 
+slow_tasks = set()
+
+
+async def defer_if_slow(interaction: discord.Interaction):
+    await asyncio.sleep(2.2)  # Discord gives up after 3 seconds
+    if not interaction.response.is_done():
+        try:
+            await interaction.response.defer(thinking=True)
+        except (discord.HTTPException, discord.InteractionResponded):
+            pass
+
+
 async def check_command_place(interaction: discord.Interaction) -> bool:
     """Stops server commands in a server that only has the user's external app (a group also lists them)."""
     command = interaction.command
     if (command is None or interaction.guild_id is None or interaction.is_guild_integration()
             or command.qualified_name in ANYWHERE_COMMANDS):
+        if interaction.type is discord.InteractionType.application_command:
+            task = asyncio.create_task(defer_if_slow(interaction))
+            slow_tasks.add(task)
+            task.add_done_callback(slow_tasks.discard)
         return True
     if interaction.type is discord.InteractionType.application_command:
         await interaction.response.send_message("This command only works in servers that have added the bot.",
@@ -2339,6 +2355,20 @@ def status_activity(client=None):
     guilds = client.guilds if client else []
     server = guilds[0].name if len(guilds) == 1 else f"{len(guilds)} servers" if guilds else "the server"
     return discord.Activity(type=discord.ActivityType.watching, name=BOT_STATUS.replace("{server}", server)[:128])
+
+
+def presence_allowed() -> bool:
+    """True when "Presence Intent" is on for this bot (needed to read custom statuses for vanity roles)."""
+    import urllib.request
+    request = urllib.request.Request("https://discord.com/api/v10/applications/@me",
+                                     headers={"Authorization": f"Bot {TOKEN}", "User-Agent": "DiscordBot (bot, 1.0)"})
+    try:
+        with urllib.request.urlopen(request, timeout=8) as reply:
+            flags = json.loads(reply.read()).get("flags", 0)
+    except Exception as error:
+        print(f"Could not check the Presence Intent: {error!r}")
+        return False
+    return bool(flags & ((1 << 12) | (1 << 13)))
 
 
 class MyBot(commands.Bot):
@@ -2359,6 +2389,7 @@ class MyBot(commands.Bot):
         intents = discord.Intents.default()
         intents.members = True          # needed for join events
         intents.message_content = True  # needed for prefix commands and transcripts
+        intents.presences = presence_allowed()  # for /vanity role
         super().__init__(command_prefix=get_prefix, intents=intents, help_command=None, case_insensitive=True,
                          activity=status_activity(),
                          status=discord.Status.online)
@@ -15542,6 +15573,140 @@ for _name in ("eco", "daily", "balance", "shop", "inventory", "profile"):
     bot.tree.remove_command(_name)
 HELP_PAGES.pop("Economy", None)
 HELP_PAGES["General"][1].append(("lb", "[m|i]", "Top members by messages or invites"))
+
+# ---------------- Tag role and vanity role ----------------
+RISKY_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels", "manage_messages", "manage_webhooks",
+               "manage_nicknames", "kick_members", "ban_members", "moderate_members", "mention_everyone")
+
+
+def role_notice(title: str, text: str, member: discord.Member) -> discord.Embed:
+    embed = simple_card(title, text, "reactionrole")
+    embed.set_thumbnail(url=member.display_avatar.url)
+    return embed
+
+
+async def send_role_notice(member: discord.Member, channel_id, title: str, text: str):
+    channel = member.guild.get_channel(channel_id or 0)
+    if not channel:
+        return
+    try:
+        await channel.send(embed=role_notice(title, text, member), allowed_mentions=NO_PINGS)
+    except discord.HTTPException as error:
+        print(f"Role message failed: {error}")
+
+
+class RoleNoticeView(PanelView):
+    """Setup menu: a role, a channel, and for vanity roles the text members put in their status."""
+
+    def __init__(self, owner_id: int, guild: discord.Guild, key: str):
+        self.key = key
+        super().__init__(owner_id, guild, "manage_roles")
+
+    def cfg(self) -> dict:
+        return dict(get_setting(self.guild.id, self.key) or {})
+
+    def save(self, **changes):
+        set_setting(self.guild.id, self.key, {**self.cfg(), **changes})
+
+    def build(self):
+        self.add_roles_menu("1. Choose the role", self.pick_role, row=0)
+        self.add_channels_menu("2. Choose the message channel", self.pick_channel, row=1)
+        if self.key == "vanityrole":
+            self.add_button("Status Text", "rename", "\U0001F4DD", self.write, style=discord.ButtonStyle.primary, row=2)
+        self.add_button("Turn Off", "white_trash", "\U0001F5D1", self.off, style=discord.ButtonStyle.danger, row=2)
+
+    def embed(self) -> discord.Embed:
+        cfg = self.cfg()
+        text = (f"**Role:** {'<@&%d>' % cfg['role'] if cfg.get('role') else 'None'}\n"
+                f"**Channel:** {'<#%d>' % cfg['channel'] if cfg.get('channel') else 'None'}\n")
+        if self.key == "tagrole":
+            return simple_card("Tag Role Setup", text + "A message is sent when a member gets this role.", "reactionrole")
+        text += f"**Status text:** {vanity_text(self.guild, cfg) or 'Not set'}\n"
+        text += ("Members with this text in their custom status get the role." if bot.intents.presences else
+                 "**Not working yet:** turn on Presence Intent in the Developer Portal (Bot page), then restart the bot.")
+        return simple_card("Vanity Role Setup", text, "reactionrole")
+
+    async def pick_role(self, interaction, roles):
+        role = self.guild.get_role(roles[0].id) if roles else None
+        if role:
+            actor, me = interaction.user, self.guild.me
+            if role.is_default() or role.managed or role >= me.top_role:
+                return await say(interaction, "I cannot give that role. Pick a normal role below my highest role.")
+            if actor != self.guild.owner and role >= actor.top_role:
+                return await say(interaction, "That role is not below your highest role.")
+            if self.key == "vanityrole" and any(getattr(role.permissions, p) for p in RISKY_PERMS):
+                return await say(interaction, "That role has staff permissions. Anyone could take it through their status.")
+        self.save(role=role.id if role else None)
+        await self.redraw(interaction)
+
+    async def pick_channel(self, interaction, ids):
+        self.save(channel=ids[0] if ids else None)
+        await self.redraw(interaction)
+
+    async def write(self, interaction):
+        async def submit(i, values):
+            self.save(text=values["text"].strip())
+            await say(i, "Saved. Press any menu to see it here.")
+        await interaction.response.send_modal(FormModal("Status Text", [
+            ("text", "Text in the status, like .gg/yourserver", {"max_length": 60, "default": vanity_text(self.guild, self.cfg()) or None})], submit))
+
+    async def off(self, interaction):
+        set_setting(self.guild.id, self.key, {})
+        await self.redraw(interaction)
+
+
+def vanity_text(guild: discord.Guild, cfg: dict) -> str:
+    code = guild.vanity_url_code
+    return cfg.get("text") or (f".gg/{code}" if code else "")
+
+
+@admin_command("tagrole", "Send a message when a member gets a role")
+async def tagrole_command(ctx: commands.Context):
+    await open_panel(ctx, RoleNoticeView(ctx.author.id, ctx.guild, "tagrole"))
+
+
+@bot.hybrid_group(name="vanity", fallback="role", description="Give a role to members who show your invite in their status",
+                  invoke_without_command=True)
+@app_commands.guild_only()
+@app_commands.default_permissions(manage_roles=True)
+@need_perms(manage_roles=True)
+async def vanity_command(ctx: commands.Context):
+    await open_panel(ctx, RoleNoticeView(ctx.author.id, ctx.guild, "vanityrole"))
+
+
+@bot.listen("on_member_update")
+async def tag_role_listener(before: discord.Member, after: discord.Member):
+    cfg = get_setting(after.guild.id, "tagrole") or {}
+    role = after.guild.get_role(cfg.get("role") or 0)
+    if role and role in after.roles and role not in before.roles:
+        await send_role_notice(after, cfg.get("channel"), "New Role", f"{after.mention} got the {role.mention} role.")
+
+
+@bot.listen("on_presence_update")
+async def vanity_listener(before: discord.Member, after: discord.Member):
+    if after.bot or after.status == discord.Status.offline:
+        return  # offline members have no status to read, so they keep the role
+    cfg = get_setting(after.guild.id, "vanityrole") or {}
+    role = after.guild.get_role(cfg.get("role") or 0)
+    wanted = vanity_text(after.guild, cfg).lower()
+    if not role or not wanted or role >= after.guild.me.top_role:
+        return
+    status = " ".join(a.name or "" for a in after.activities if isinstance(a, discord.CustomActivity)).lower()
+    shown, has = wanted in status, role in after.roles
+    try:
+        if shown and not has:
+            await after.add_roles(role, reason="Vanity status")
+            await send_role_notice(after, cfg.get("channel"), "Vanity Role",
+                                   f"{after.mention} got the {role.mention} role for showing **{wanted}**.")
+        elif has and not shown:
+            await after.remove_roles(role, reason="Vanity status removed")
+    except discord.HTTPException as error:
+        print(f"Vanity role failed: {error}")
+
+
+HELP_PAGES["General"][1].extend([("tagrole", "", "Message when a member gets a role"),
+                                 ("vanity", "role", "Role for showing your invite in the status")])
+NOPREFIX_NEVER.update({"tagrole", "vanity"})
 
 watch_hot_tables()  # after every table has been created
 
