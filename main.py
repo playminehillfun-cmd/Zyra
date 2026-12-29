@@ -15584,7 +15584,8 @@ NOTICE_DEFAULTS = {
                 "message": "{user} is now using the **{tag}** tag and got the {role} role.",
                 "removed": "{user} changed their server tag, so the {role} role was removed."},
     "vanityrole": {"title": "Vanity Role",
-                   "message": "{user} got the {role} role for showing **{status}**."},
+                   "message": "{user} got the {role} role for showing **{status}**.",
+                   "removed": "{user} removed **{status}** from their status, so the {role} role was removed."},
 }
 
 
@@ -15638,8 +15639,8 @@ class RoleNoticeView(PanelView):
         text = (f"**Role:** {'<@&%d>' % cfg['role'] if cfg.get('role') else 'None'}\n"
                 f"**Channel:** {'<#%d>' % cfg['channel'] if cfg.get('channel') else 'None'}\n")
         preview = f"**Title:** {notice_text(self.key, cfg, 'title')[:100]}\n**Message:** {notice_text(self.key, cfg, 'message')[:600]}\n"
+        preview += f"**Removed message:** {notice_text(self.key, cfg, 'removed')[:600]}\n"
         if self.key == "tagrole":
-            preview += f"**Removed message:** {notice_text(self.key, cfg, 'removed')[:600]}\n"
             return simple_card("Tag Role Setup", text + preview + "Members who use this server's tag get the role and a message.",
                                "reactionrole", plain=True)
         text += preview
@@ -15685,8 +15686,7 @@ class RoleNoticeView(PanelView):
         words = "{user} {role} " + ("{tag}" if self.key == "tagrole" else "{status}")
         fields = [("title", "Title", {"max_length": 100, "default": notice_text(self.key, cfg, "title")}),
                   ("message", f"Message: {words}", {"long": True, "default": notice_text(self.key, cfg, "message")})]
-        if self.key == "tagrole":
-            fields.append(("removed", "Message when the role is removed", {"long": True, "default": notice_text(self.key, cfg, "removed")}))
+        fields.append(("removed", "Message when the role is removed", {"long": True, "default": notice_text(self.key, cfg, "removed")}))
 
         async def submit(i, values):
             self.save(**{name: value.strip() for name, value in values.items()})
@@ -15828,18 +15828,56 @@ async def vanity_listener(before: discord.Member, after: discord.Member):
         return
     status = " ".join(a.name or "" for a in after.activities if isinstance(a, discord.CustomActivity)).lower()
     shown, has = wanted in status, role in after.roles
+    busy = ("vanity", after.guild.id, after.id)
+    if shown == has or busy in tag_busy:
+        return
+    tag_busy.add(busy)
+    words = {"user": after.mention, "role": role.mention, "status": wanted}
     try:
-        if shown and not has:
+        if shown:
             await after.add_roles(role, reason="Vanity status")
-            words = {"user": after.mention, "role": role.mention, "status": wanted}
             await send_role_notice(after, cfg.get("channel"), notice_text("vanityrole", cfg, "title", **words),
                                    notice_text("vanityrole", cfg, "message", **words))
-        elif has and not shown:
+        else:
             await after.remove_roles(role, reason="Vanity status removed")
+            await send_role_notice(after, cfg.get("channel"), notice_text("vanityrole", cfg, "title", **words),
+                                   notice_text("vanityrole", cfg, "removed", **words))
     except discord.HTTPException as error:
         print(f"Vanity role failed: {error}")
+    finally:
+        tag_busy.discard(busy)
 
 
+def draw_wasted(avatar: bytes) -> bytes:
+    """The member's picture turned grey, with WASTED across it."""
+    from PIL import Image, ImageDraw, ImageEnhance, ImageOps
+    picture = ImageOps.fit(Image.open(io.BytesIO(avatar)).convert("RGB"), (600, 600))
+    picture = ImageEnhance.Brightness(ImageOps.grayscale(picture).convert("RGB")).enhance(0.6).convert("RGBA")
+    band = Image.new("RGBA", picture.size, (0, 0, 0, 0))
+    ImageDraw.Draw(band).rectangle((0, 230, 600, 370), fill=(0, 0, 0, 170))
+    picture = Image.alpha_composite(picture, band)
+    ImageDraw.Draw(picture).text((300, 300), "WASTED", font=welcome_font(120), anchor="mm", fill=(200, 30, 30, 255),
+                                 stroke_width=4, stroke_fill=(0, 0, 0, 255))
+    out = io.BytesIO()
+    picture.save(out, "PNG")
+    return out.getvalue()
+
+
+@bot.command(name="kill", help="Knock out a member, game style")
+@commands.guild_only()
+@commands.cooldown(1, 5, commands.BucketType.user)
+async def kill_command(ctx: commands.Context, member: discord.Member):
+    if member == ctx.author:
+        return await reply(ctx, "You can't use this on yourself. Pick someone else.")
+    embed = simple_card("Wasted", f"{ctx.author.mention} took out {member.mention} in the game.", "reactionrole", plain=True)
+    avatar = await member.display_avatar.replace(size=512, static_format="png").read()
+    picture = await asyncio.to_thread(draw_wasted, avatar)
+    embed.set_image(url="attachment://wasted.png")
+    await ctx.send(embed=embed, file=discord.File(io.BytesIO(picture), filename="wasted.png"), allowed_mentions=NO_PINGS)
+
+
+HELP_PAGES["General"][1].append(("kill", "<@user>", "Knock out a member, game style"))
+NOPREFIX_NEVER.add("kill")
 HELP_PAGES["General"][1].extend([("tagrole", "", "Role and message for using the server tag"),
                                  ("vanity", "role", "Role for showing your invite in the status")])
 NOPREFIX_NEVER.update({"tagrole", "vanity"})
