@@ -15579,14 +15579,25 @@ RISKY_PERMS = ("administrator", "manage_guild", "manage_roles", "manage_channels
                "manage_nicknames", "kick_members", "ban_members", "moderate_members", "mention_everyone")
 
 
-TAG_EMOJI = "<:IND_rBoy:1587146205765574796>"
+NOTICE_DEFAULTS = {
+    "tagrole": {"title": "Server Tag",
+                "message": "{user} is now using the **{tag}** tag and got the {role} role.",
+                "removed": "{user} changed their server tag, so the {role} role was removed."},
+    "vanityrole": {"title": "Vanity Role",
+                   "message": "{user} got the {role} role for showing **{status}**."},
+}
+
+
+def notice_text(key: str, cfg: dict, field: str, **words) -> str:
+    """The saved title or message (or the default), with {user}, {role}, {tag} and {status} filled in."""
+    text = cfg.get(field) or NOTICE_DEFAULTS[key][field]
+    for name, value in words.items():
+        text = text.replace("{" + name + "}", str(value))
+    return text
 
 
 def role_notice(title: str, text: str, member: discord.Member) -> discord.Embed:
-    if title == "Server Tag":
-        embed = simple_card(f"{TAG_EMOJI} {title}", text, "reactionrole", plain=True)  # your emoji, not the dark icon
-    else:
-        embed = simple_card(title, text, "reactionrole")
+    embed = simple_card(title, text, "reactionrole", plain=True)  # plain: no icon before the title
     embed.set_thumbnail(url=member.display_avatar.url)
     return embed
 
@@ -15619,18 +15630,23 @@ class RoleNoticeView(PanelView):
         self.add_channels_menu("2. Choose the message channel", self.pick_channel, row=1)
         if self.key == "vanityrole":
             self.add_button("Status Text", "rename", "\U0001F4DD", self.write, style=discord.ButtonStyle.primary, row=2)
+        self.add_button("Title & Message", "rename", "\U0001F4AC", self.write_message, style=discord.ButtonStyle.primary, row=2)
         self.add_button("Turn Off", "white_trash", "\U0001F5D1", self.off, style=discord.ButtonStyle.danger, row=2)
 
     def embed(self) -> discord.Embed:
         cfg = self.cfg()
         text = (f"**Role:** {'<@&%d>' % cfg['role'] if cfg.get('role') else 'None'}\n"
                 f"**Channel:** {'<#%d>' % cfg['channel'] if cfg.get('channel') else 'None'}\n")
+        preview = f"**Title:** {notice_text(self.key, cfg, 'title')[:100]}\n**Message:** {notice_text(self.key, cfg, 'message')[:600]}\n"
         if self.key == "tagrole":
-            return simple_card("Tag Role Setup", text + "Members who use this server's tag get the role and a message.", "reactionrole")
+            preview += f"**Removed message:** {notice_text(self.key, cfg, 'removed')[:600]}\n"
+            return simple_card("Tag Role Setup", text + preview + "Members who use this server's tag get the role and a message.",
+                               "reactionrole", plain=True)
+        text += preview
         text += f"**Status text:** {vanity_text(self.guild, cfg) or 'Not set'}\n"
         text += ("Members with this text in their custom status get the role." if bot.intents.presences else
                  "**Not working yet:** turn on Presence Intent in the Developer Portal (Bot page), then restart the bot.")
-        return simple_card("Vanity Role Setup", text, "reactionrole")
+        return simple_card("Vanity Role Setup", text, "reactionrole", plain=True)
 
     async def pick_role(self, interaction, roles):
         role = self.guild.get_role(roles[0].id) if roles else None
@@ -15663,6 +15679,19 @@ class RoleNoticeView(PanelView):
             await say(i, "Saved. Press any menu to see it here.")
         await interaction.response.send_modal(FormModal("Status Text", [
             ("text", "Text in the status, like .gg/yourserver", {"max_length": 60, "default": vanity_text(self.guild, self.cfg()) or None})], submit))
+
+    async def write_message(self, interaction):
+        cfg = self.cfg()
+        words = "{user} {role} " + ("{tag}" if self.key == "tagrole" else "{status}")
+        fields = [("title", "Title", {"max_length": 100, "default": notice_text(self.key, cfg, "title")}),
+                  ("message", f"Message: {words}", {"long": True, "default": notice_text(self.key, cfg, "message")})]
+        if self.key == "tagrole":
+            fields.append(("removed", "Message when the role is removed", {"long": True, "default": notice_text(self.key, cfg, "removed")}))
+
+        async def submit(i, values):
+            self.save(**{name: value.strip() for name, value in values.items()})
+            await self.redraw(i)
+        await interaction.response.send_modal(FormModal("Title and Message", fields, submit))
 
     async def off(self, interaction):
         set_setting(self.guild.id, self.key, {})
@@ -15714,14 +15743,16 @@ async def apply_tag_role(guild: discord.Guild, data: dict, announce: bool = True
         if not wears:
             await member.remove_roles(role, reason="Server tag removed")
             if announce:
-                await send_role_notice(member, cfg.get("channel"), "Server Tag",
-                                       f"{member.mention} changed their server tag, so the {role.mention} role was removed.")
+                words = {"user": member.mention, "role": role.mention, "tag": (user.get("primary_guild") or {}).get("tag") or "server"}
+                await send_role_notice(member, cfg.get("channel"), notice_text("tagrole", cfg, "title", **words),
+                                       notice_text("tagrole", cfg, "removed", **words))
             return True
         await member.add_roles(role, reason="Uses the server tag")
         if announce:
             tag = (user.get("primary_guild") or {}).get("tag") or "server"
-            await send_role_notice(member, cfg.get("channel"), "Server Tag",
-                                   f"{member.mention} is now using the **{tag}** tag and got the {role.mention} role.")
+            words = {"user": member.mention, "role": role.mention, "tag": tag}
+            await send_role_notice(member, cfg.get("channel"), notice_text("tagrole", cfg, "title", **words),
+                                   notice_text("tagrole", cfg, "message", **words))
         return True
     except discord.HTTPException as error:
         print(f"Tag role failed: {error}")
@@ -15800,8 +15831,9 @@ async def vanity_listener(before: discord.Member, after: discord.Member):
     try:
         if shown and not has:
             await after.add_roles(role, reason="Vanity status")
-            await send_role_notice(after, cfg.get("channel"), "Vanity Role",
-                                   f"{after.mention} got the {role.mention} role for showing **{wanted}**.")
+            words = {"user": after.mention, "role": role.mention, "status": wanted}
+            await send_role_notice(after, cfg.get("channel"), notice_text("vanityrole", cfg, "title", **words),
+                                   notice_text("vanityrole", cfg, "message", **words))
         elif has and not shown:
             await after.remove_roles(role, reason="Vanity status removed")
     except discord.HTTPException as error:
